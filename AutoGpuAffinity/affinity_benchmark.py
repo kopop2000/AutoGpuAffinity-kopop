@@ -481,7 +481,8 @@ def _parse_usage_table(section: str) -> dict[str, Any]:
         fields = line.split(",")
         if len(fields) != expected + 1:
             continue
-        module = fields[-1].strip()
+        # xperf may quote module labels (notably "Unknown").
+        module = fields[-1].strip().strip('"').strip("'").strip()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", module):
             continue
         cpu_values: dict[str, int] = {}
