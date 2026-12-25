@@ -20,6 +20,8 @@ For every candidate:
 - Warm up for 5 seconds (configurable).
 - Capture three separate 90-second measurements (configurable).
 - During every measurement, capture PresentMon and an xperf kernel ETW trace for DPC/ISR.
+- The kernel ETW logger uses a fixed pool of 64 × 256-KB buffers (16 MB) for comparable capture capacity across candidates.
+- Query the live NT Kernel Logger counters after each sample and save Events Lost, Log Buffers Lost, and Real Time Buffers Lost where reported.
 - Stop only the process and tracing session started by this run.
 - Move to the next candidate.
 
@@ -82,7 +84,8 @@ The xperf report is parsed for:
 - Total and mean execution time.
 - Execution-time histogram bucket upper bounds for P95/P99.
 - Per-logical-processor execution time.
-- Per-module execution time, including NVIDIA and Windows graphics modules where reported.
+- Per-logical-processor execution time for NVIDIA / Windows graphics modules where reported.
+- ETW lost-event and lost-buffer counters, so captures with incomplete trace data can be flagged.
 
 **Interpretation note:** xperf `dpcisr` measures DPC/ISR execution durations and CPU time. Its histogram-derived P95/P99 values are bucket upper bounds, not exact event percentiles. This report does **not** measure time waiting in the DPC queue; queue-wait latency is a separate ETW analysis problem. Raw ETLs are retained by default so the traces can be reopened in Windows Performance Analyzer.
 
