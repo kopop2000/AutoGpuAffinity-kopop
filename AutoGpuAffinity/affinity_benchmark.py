@@ -507,7 +507,7 @@ def _parse_usage_table(section: str) -> dict[str, Any]:
 
         # xperf may quote module labels (notably "Unknown").
         module = raw_module.strip().strip('"').strip("'").strip()
-        module = module.replace("/", "\\\\").rsplit("\\\\", 1)[-1]
+        module = module.replace("/", "\\").rsplit("\\", 1)[-1]
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", module):
             continue
         cpu_values: dict[str, int] = {}
