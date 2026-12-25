@@ -16,6 +16,8 @@ class Api(Enum):
 class Settings:
     cache_duration: int
     benchmark_duration: int
+    benchmark_repeats: int
+    include_smt_pairs: bool
     custom_cpus: list[int]
     api: Api
     sync_driver_affinity: bool
@@ -62,6 +64,8 @@ class Config:
         self.settings = Settings(
             cache_duration=config.getint("settings", "cache_duration"),
             benchmark_duration=config.getint("settings", "benchmark_duration"),
+            benchmark_repeats=config.getint("settings", "benchmark_repeats", fallback=3),
+            include_smt_pairs=config.getboolean("settings", "include_smt_pairs", fallback=True),
             custom_cpus=Config.str_to_int_array(config.get("settings", "custom_cpus")),
             api=apis[config.getint("settings", "api")],
             sync_driver_affinity=config.getboolean("settings", "sync_driver_affinity"),
@@ -90,8 +94,16 @@ class Config:
     def validate_config(self):
         errors = 0
 
-        if self.settings.cache_duration < 0 or self.settings.benchmark_duration <= 0:
-            LOG_CONFIG.error("invalid durations specified")
+        if self.settings.cache_duration < 0 or self.settings.benchmark_duration < 10:
+            LOG_CONFIG.error("warm-up must be non-negative and benchmark duration must be at least 10 seconds")
+            errors += 1
+
+        if not 1 <= self.settings.benchmark_repeats <= 10:
+            LOG_CONFIG.error("benchmark_repeats must be between 1 and 10")
+            errors += 1
+
+        if any(cpu < 0 for cpu in self.settings.custom_cpus):
+            LOG_CONFIG.error("custom_cpus cannot contain negative processor indexes")
             errors += 1
 
         if self.xperf.enabled and not os.path.exists(self.xperf.location):
