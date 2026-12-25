@@ -1082,39 +1082,6 @@ def run_affinity_benchmark(
                 etl_path = run_dir / "kernel.etl"
                 report_path = run_dir / "dpcisr.txt"
                 pm_stderr = run_dir / "presentmon-stderr.txt"
-                active_run_dir = run_dir
-                active_etl_path = etl_path
-
-                print(
-                    f"  Run {repeat}/{cfg.settings.benchmark_repeats}: "
-                    f"{cfg.settings.benchmark_duration}s PresentMon + ETW"
-                )
-                _start_etw(xperf_path, run_dir)
-                active_trace = True
-
-                pm_command = [
-                    str(presentmon_path),
-                    "-no_top",
-                    "-timed",
-                    str(cfg.settings.benchmark_duration),
-                    "-process_name",
-                    subject.name,
-                    "-output_file",
-                    str(csv_path),
-                    "-terminate_after_timed",
-                    "-session_name",
-                    f"AGAB_{session_stamp.replace('-', '')}_{index:02d}_{repeat:02d}",
-                ]
-                with pm_stderr.open("w", encoding="utf-8", errors="replace") as error_file:
-                    pm_result = subprocess.run(
-                        pm_command,
-                        cwd=str(presentmon_path.parent),
-                        stdout=subprocess.DEVNULL,
-                        stderr=error_file,
-                        timeout=int(cfg.settings.benchmark_duration) + 60,
-                        check=False,
-                    )
-
                 print(
                     f"  Run {repeat}/{cfg.settings.benchmark_repeats}: "
                     f"{cfg.settings.benchmark_duration}s PresentMon"
