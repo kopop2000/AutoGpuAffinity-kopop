@@ -1019,6 +1019,14 @@ def run_affinity_benchmark(
             _atomic_json(session_dir / "manifest.json", manifest)
             print("\nBenchmark cancelled before any affinity change.")
             return 130
+        except EOFError:
+            write_affinity_journal(backup_path, snapshot, "not_started")
+            manifest["status"] = "cancelled_no_interactive_console"
+            manifest["affinity_restore_status"] = "not_modified"
+            manifest["finished_local"] = dt.datetime.now().astimezone().isoformat()
+            _atomic_json(session_dir / "manifest.json", manifest)
+            LOG.error("No interactive console is available. Set skip_confirmation=true to run unattended.")
+            return 2
     else:
         print("Confirmation prompt disabled; starting Benchmark Lab.")
 
