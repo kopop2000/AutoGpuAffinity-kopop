@@ -91,7 +91,7 @@ def restart_driver(hwid: str) -> int:
 
 def apply_affinity(hwids: list[str], cpu: int = -1, apply: bool = True) -> int:
     for hwid in hwids:
-        policy_path = f"SYSTEM\\ControlSet001\\Enum\\{hwid}\\Device Parameters\\Interrupt Management\\Affinity Policy"
+        policy_path = f"SYSTEM\\CurrentControlSet\\Enum\\{hwid}\\Device Parameters\\Interrupt Management\\Affinity Policy"
 
         if apply and cpu > -1:
             mask = 1 << cpu
@@ -404,7 +404,8 @@ def main() -> int:
         )
         return 1
 
-    if args.apply_affinity:
+    # CPU 0 is a valid affinity target; test against None, not truthiness.
+    if args.apply_affinity is not None:
         if not 0 <= args.apply_affinity <= cpu_count:
             LOG_CLI.error("invalid affinity specified %d", args.apply_affinity)
             return 1
