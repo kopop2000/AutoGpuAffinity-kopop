@@ -9,6 +9,7 @@ from affinity_benchmark import (
     analyze_presentmon_csv,
     build_candidates,
     parse_dpcisr_report,
+    parse_kernel_logger_stats,
 )
 
 
@@ -89,6 +90,37 @@ class AffinityMaskTests(unittest.TestCase):
             affinity_mask([64])
 
 
+class KernelLoggerStatsTests(unittest.TestCase):
+    def test_reads_nt_kernel_logger_lost_buffer_counters(self):
+        output = """
+Logger Name           : NT Kernel Logger
+Logger Id             : ffff
+Buffer Size           : 256
+Minimum Buffers       : 64
+Maximum Buffers       : 64
+Number of Buffers     : 64
+Free Buffers          : 31
+Buffers Written       : 120
+Events Lost           : 0
+Log Buffers Lost      : 0
+Real Time Buffers Lost: 0
+
+Logger Name           : SomeUserSession
+Logger Id             : 4
+Events Lost           : 999
+"""
+        stats = parse_kernel_logger_stats(output)
+        self.assertEqual(stats["buffer_size_kb"], 256)
+        self.assertEqual(stats["minimum_buffers"], 64)
+        self.assertEqual(stats["maximum_buffers"], 64)
+        self.assertEqual(stats["events_lost"], 0)
+        self.assertEqual(stats["log_buffers_lost"], 0)
+        self.assertEqual(stats["real_time_buffers_lost"], 0)
+
+    def test_handles_missing_kernel_logger(self):
+        self.assertEqual(parse_kernel_logger_stats("Logger Name : AppSession"), {})
+
+
 class EtwParserTests(unittest.TestCase):
     def test_parses_dpc_isr_counts_gpu_module_time_and_histogram(self):
         report = """
@@ -136,6 +168,33 @@ Elapsed Time, >        5 usecs AND <=       10 usecs,      1, or 10.00%
         self.assertEqual(isr["total_execution_us"], 60)
         self.assertEqual(isr["gpu_module_execution_us"], 60)
         self.assertEqual(isr["p95_bucket_upper_us"], 10)
+
+    def test_parses_older_whitespace_table_format(self):
+        report = """
+DPC Info
+CPU Usage Summing By Module For the Whole Trace
+CPU Usage from 0 us to 1000000 us:
+CPU 0 Usage CPU 1 Usage
+usec % usec % Module
+32 0.00 20 0.00 CLASSPNP.SYS
+100 0.01 200 0.02 dxgkrnl.sys
+Total = 10
+Elapsed Time, > 0 usecs AND <= 1 usecs, 2, or 20.00%
+Elapsed Time, > 1 usecs AND <= 2 usecs, 8, or 80.00%
+Interrupt Info
+CPU Usage Summing By Module For the Whole Trace
+CPU Usage from 0 us to 1000000 us:
+CPU 0 Usage CPU 1 Usage
+usec % usec % Module
+10 0.00 5 0.00 dxgkrnl.sys
+Total = 2
+Elapsed Time, > 0 usecs AND <= 1 usecs, 1, or 50.00%
+Elapsed Time, > 1 usecs AND <= 2 usecs, 1, or 50.00%
+"""
+        parsed = parse_dpcisr_report(report)
+        self.assertEqual(parsed["dpc"]["module_execution_us"]["CLASSPNP.SYS"], {"0": 32, "1": 20})
+        self.assertEqual(parsed["dpc"]["gpu_module_execution_us"], 300)
+        self.assertEqual(parsed["isr"]["gpu_module_execution_us"], 15)
 
     def test_rejects_unrecognized_report(self):
         with self.assertRaises(ValueError):
