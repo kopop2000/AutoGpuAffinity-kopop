@@ -551,12 +551,12 @@ def _bucket_upper_for_percentile(bins: list[dict[str, Any]], percentile: float) 
 
 def parse_kernel_logger_stats(output: str) -> dict[str, int | None]:
     """Parse NT Kernel Logger buffer counters from xperf -loggers output."""
-    blocks = re.split(r"(?=Logger\\s+Name\\s*:)", output, flags=re.IGNORECASE)
+    blocks = re.split(r"(?=Logger\s+Name\s*:)", output, flags=re.IGNORECASE)
     block = next(
         (
             item for item in blocks
             if re.search(
-                r"Logger\\s+Name\\s*:\\s*(?:NT Kernel Logger|Circular Kernel Context Logger)",
+                r"Logger\s+Name\s*:\s*(?:NT Kernel Logger|Circular Kernel Context Logger)",
                 item,
                 flags=re.IGNORECASE,
             )
@@ -568,7 +568,7 @@ def parse_kernel_logger_stats(output: str) -> dict[str, int | None]:
 
     def read(label: str) -> int | None:
         match = re.search(
-            rf"(?m)^\\s*{label}\\s*:\\s*([\\d,]+)",
+            rf"(?m)^\s*{label}\s*:\s*([\d,]+)",
             block,
             flags=re.IGNORECASE,
         )
@@ -589,7 +589,7 @@ def parse_kernel_logger_stats(output: str) -> dict[str, int | None]:
 
 def query_kernel_logger_stats(xperf_path: Path, output_path: Path) -> dict[str, int | None]:
     result = _run_command([str(xperf_path), "-loggers"], timeout=30)
-    output = (result.stdout or "") + "\\n" + (result.stderr or "")
+    output = (result.stdout or "") + "\n" + (result.stderr or "")
     output_path.write_text(output, encoding="utf-8", errors="replace")
     stats = parse_kernel_logger_stats(output)
     if not stats:
