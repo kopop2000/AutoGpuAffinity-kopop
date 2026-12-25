@@ -157,7 +157,7 @@ def _encode_registry_data(value: Any, value_type: int) -> Any:
         return {"items": list(value)}
     if value_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
         return {"text": str(value)}
-    if value_type == winreg.REG_DWORD_BIG_ENDIAN:
+    if value_type == getattr(winreg, "REG_DWORD_BIG_ENDIAN", -999):
         return {"integer": int(value)}
     return {"integer": int(value)}
 
@@ -799,23 +799,16 @@ def run_affinity_benchmark(
     if not candidates:
         raise RuntimeError("No benchmark candidates were built from the Windows CPU topology.")
 
-    session_stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    session_dir = captures_root / f"AutoGpuAffinity-{session_stamp}"
-    session_dir.mkdir(parents=True, exist_ok=False)
-    backup_path = session_dir / "affinity-backup.json"
-    snapshot = snapshot_affinity(hwids_gpu)
-    write_affinity_journal(backup_path, snapshot, "pending")
-
     subject_paths = {
-        1: program_dir / "bin" / "liblava" / "lava-triangle.exe",
-        2: program_dir / "bin" / "D3D9-benchmark.exe",
+        Api.LIBLAVA: program_dir / "bin" / "liblava" / "lava-triangle.exe",
+        Api.D3D9: program_dir / "bin" / "D3D9-benchmark.exe",
     }
     subject = subject_paths[cfg.settings.api]
     if not subject.is_file():
         raise FileNotFoundError(f"Benchmark executable not found: {subject}")
 
     subject_args: list[str] = []
-    if int(cfg.settings.api.value) == 1:
+    if cfg.settings.api == Api.LIBLAVA:
         subject_args = [
             f"--fullscreen={int(cfg.liblava.fullscreen)}",
             f"--width={cfg.liblava.x_resolution}",
@@ -823,6 +816,13 @@ def run_affinity_benchmark(
             f"--fps_cap={cfg.liblava.fps_cap}",
             f"--triple_buffering={int(cfg.liblava.triple_buffering)}",
         ]
+
+    session_stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    session_dir = captures_root / f"AutoGpuAffinity-{session_stamp}"
+    session_dir.mkdir(parents=True, exist_ok=False)
+    backup_path = session_dir / "affinity-backup.json"
+    snapshot = snapshot_affinity(hwids_gpu)
+    write_affinity_journal(backup_path, snapshot, "pending")
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -875,7 +875,15 @@ def run_affinity_benchmark(
     print("The benchmark process remains unrestricted by CPU affinity (sync_driver_affinity=false).")
     print(f"Registry backup: {backup_path}")
     print("Press Enter to begin; Ctrl+C attempts ETW stop and affinity restoration.")
-    input()
+    try:
+        input()
+    except KeyboardInterrupt:
+        write_affinity_journal(backup_path, snapshot, "not_started")
+        manifest["status"] = "cancelled_before_start"
+        manifest["finished_local"] = dt.datetime.now().astimezone().isoformat()
+        _atomic_json(session_dir / "manifest.json", manifest)
+        print("\nBenchmark cancelled before any affinity change.")
+        return 130
 
     try:
         for index, candidate in enumerate(candidates, start=1):
