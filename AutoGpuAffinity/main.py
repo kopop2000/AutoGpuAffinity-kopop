@@ -4,6 +4,7 @@ import ctypes
 import datetime
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,9 +13,11 @@ import time
 import traceback
 import winreg
 from typing import NoReturn
+from pathlib import Path
 
 import consts
 import framerate
+import game_capture
 import psutil
 import setupapi
 import wmi
@@ -31,44 +34,48 @@ def start_afterburner(path: str, profile: int) -> None:
 
 def set_driver_state(hwid: str, state: int) -> int:
     device_info_handle = setupapi.SetupDiGetClassDevsW(
-        None, ctypes.c_wchar_p(hwid), None, setupapi.DIGCF_ALLCLASSES | setupapi.DIGCF_DEVICEINTERFACE
+        None, ctypes.c_wchar_p(hwid), None,
+        setupapi.DIGCF_ALLCLASSES | setupapi.DIGCF_DEVICEINTERFACE,
     )
-
-    if device_info_handle == -1:
-        LOG_CLI.error(f"SetupDiGetClassDevsW failed: {ctypes.GetLastError()}")
+    invalid_handle = ctypes.c_void_p(-1).value
+    if device_info_handle in (-1, invalid_handle, None):
+        LOG_CLI.error("SetupDiGetClassDevsW failed: %s", ctypes.get_last_error())
         return 1
 
-    dev_info_data = setupapi.SP_DEVINFO_DATA()
-    dev_info_data.cbSize = ctypes.sizeof(setupapi.SP_DEVINFO_DATA)
+    try:
+        dev_info_data = setupapi.SP_DEVINFO_DATA()
+        dev_info_data.cbSize = ctypes.sizeof(setupapi.SP_DEVINFO_DATA)
 
-    if not setupapi.SetupDiEnumDeviceInfo(device_info_handle, 0, ctypes.byref(dev_info_data)):
-        LOG_CLI.error(f"SetupDiEnumDeviceInfo failed: {ctypes.GetLastError()}")
-        return 1
+        if not setupapi.SetupDiEnumDeviceInfo(
+            device_info_handle, 0, ctypes.byref(dev_info_data)
+        ):
+            LOG_CLI.error("SetupDiEnumDeviceInfo failed: %s", ctypes.get_last_error())
+            return 1
 
-    params = setupapi.SP_PROPCHANGE_PARAMS()
+        params = setupapi.SP_PROPCHANGE_PARAMS()
+        params.ClassInstallHeader.cbSize = ctypes.sizeof(params.ClassInstallHeader)
+        params.ClassInstallHeader.InstallFunction = setupapi.DIF_PROPERTYCHANGE
+        params.StateChange = state
+        params.Scope = setupapi.DICS_FLAG_GLOBAL
+        params.HwProfile = 0
 
-    params.ClassInstallHeader.cbSize = ctypes.sizeof(params.ClassInstallHeader)
-    params.ClassInstallHeader.InstallFunction = setupapi.DIF_PROPERTYCHANGE
-    params.StateChange = state
-    params.Scope = setupapi.DICS_FLAG_GLOBAL
-    params.HwProfile = 0
+        if not setupapi.SetupDiSetClassInstallParamsA(
+            device_info_handle,
+            ctypes.byref(dev_info_data),
+            ctypes.byref(params.ClassInstallHeader),
+            ctypes.sizeof(params),
+        ):
+            LOG_CLI.error("SetupDiSetClassInstallParamsA failed: %s", ctypes.get_last_error())
+            return 1
 
-    if not setupapi.SetupDiSetClassInstallParamsA(
-        device_info_handle,
-        ctypes.byref(dev_info_data),
-        ctypes.byref(params.ClassInstallHeader),
-        ctypes.sizeof(params),
-    ):
-        LOG_CLI.error(f"SetupDiSetClassInstallParamsA failed: {ctypes.GetLastError()}")
-        return 1
-
-    if not setupapi.SetupDiCallClassInstaller(
-        setupapi.DIF_PROPERTYCHANGE, device_info_handle, ctypes.byref(dev_info_data)
-    ):
-        LOG_CLI.error(f"SetupDiCallClassInstaller failed: {ctypes.GetLastError()}")
-        return 1
-
-    return 0
+        if not setupapi.SetupDiCallClassInstaller(
+            setupapi.DIF_PROPERTYCHANGE, device_info_handle, ctypes.byref(dev_info_data)
+        ):
+            LOG_CLI.error("SetupDiCallClassInstaller failed: %s", ctypes.get_last_error())
+            return 1
+        return 0
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(device_info_handle)
 
 
 def restart_driver(hwid: str) -> int:
@@ -89,7 +96,7 @@ def restart_driver(hwid: str) -> int:
 
 def apply_affinity(hwids: list[str], cpu: int = -1, apply: bool = True) -> int:
     for hwid in hwids:
-        policy_path = f"SYSTEM\\ControlSet001\\Enum\\{hwid}\\Device Parameters\\Interrupt Management\\Affinity Policy"
+        policy_path = f"SYSTEM\\CurrentControlSet\\Enum\\{hwid}\\Device Parameters\\Interrupt Management\\Affinity Policy"
 
         if apply and cpu > -1:
             mask = 1 << cpu
@@ -175,35 +182,44 @@ def display_results(csv_directory: str, enable_color: bool) -> None:
     else:
         default = ""
 
-    cpus = sorted([int(file.strip("CPU-.csv")) for file in os.listdir(csv_directory)])
-    num_cpus = len(cpus)
-    # 1 CPUs means no ranking will be done
-    # 2 CPUs means only one metric will be ranked since it can be either or
-    # always leave last place unranked
+    cpu_files: dict[int, str] = {}
+    for filename in os.listdir(csv_directory):
+        match = re.fullmatch(r"CPU-(\d+)\.csv", filename, flags=re.IGNORECASE)
+        if match:
+            cpu_files[int(match.group(1))] = filename
 
-    top_n_values = num_cpus - 1 if num_cpus < 3 else len(colors)
+    if not cpu_files:
+        LOG_CLI.error("no CPU-<id>.csv files found in %s", csv_directory)
+        return
 
-    for cpu in cpus:
-        csv_file = f"CPU-{cpu}.csv"
-
+    for cpu in sorted(cpu_files):
+        csv_file = cpu_files[cpu]
         frametimes: list[float] = []
 
-        with open(f"{csv_directory}\\{csv_file}", encoding="utf-8") as file:
+        with open(os.path.join(csv_directory, csv_file), encoding="utf-8-sig", newline="") as file:
             for row in csv.DictReader(file):
-                # convert key names to lowercase because column names changed in a newer version of PresentMon
-                row_lower = {key.lower(): value for key, value in row.items()}
+                row_lower = {
+                    key.lstrip("\ufeff").lower(): value
+                    for key, value in row.items()
+                    if key is not None and value is not None
+                }
+                ms_between_presents = row_lower.get("msbetweenpresents")
+                if ms_between_presents:
+                    try:
+                        frametimes.append(float(ms_between_presents))
+                    except (TypeError, ValueError):
+                        continue
 
-                if (ms_between_presents := row_lower.get("msbetweenpresents")) is not None:
-                    frametimes.append(float(ms_between_presents))
+        try:
+            fps = framerate.Fps(frametimes)
+        except ValueError:
+            LOG_CLI.warning("no valid frametimes in %s; skipping", csv_file)
+            continue
 
-        fps = framerate.Fps(frametimes)
-
-        # results of current CPU in results dict
         results[str(cpu)] = {
             "maximum": round(fps.maximum(), 2),
             "average": round(fps.average(), 2),
             "minimum": round(fps.minimum(), 2),
-            # negate positive value so that highest negative value will be the lowest absolute value
             "stdev": round(-fps.stdev(), 2),
             **{
                 f"{metric}{value}": round(getattr(fps, metric)(value), 2)
@@ -211,6 +227,13 @@ def display_results(csv_directory: str, enable_color: bool) -> None:
                 for value in (1, 0.1, 0.01, 0.005)
             },
         }
+
+    if not results:
+        LOG_CLI.error("no valid frametime samples found in %s", csv_directory)
+        return
+
+    num_cpus = len(results)
+    top_n_values = num_cpus - 1 if num_cpus < 3 else len(colors)
 
     formatted_results: dict[str, dict[str, str]] = {cpu: {} for cpu in results}
 
@@ -279,6 +302,30 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="assign a single core affinity to graphics drivers",
     )
+    parser.add_argument(
+        "--capture-game",
+        metavar="<process.exe>",
+        type=str,
+        help="capture a running game's PresentMon data and per-CPU parking telemetry (diagnostic only)",
+    )
+    parser.add_argument(
+        "--duration",
+        type=int,
+        default=120,
+        help="capture duration in seconds (default: 120; used with --capture-game)",
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=float,
+        default=0.5,
+        help="CPU/parking sampling interval in seconds (default: 0.5)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default="captures/game-captures",
+        help="directory for game-capture sessions (default: captures/game-captures)",
+    )
 
     return parser.parse_args()
 
@@ -302,14 +349,24 @@ def main() -> int:
         f"AutoGpuAffinity Version {consts.VERSION} - GPLv3\nGitHub - https://github.com/valleyofdoom\n",
     )
 
-    if not is_admin():
-        LOG_CLI.error("administrator privileges required")
-        return 1
-
     full_program_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
     os.chdir(full_program_dir)
 
     args = parse_args()
+
+    # Real-game capture is intentionally diagnostic-only and does not change affinity.
+    # It runs before the administrative check because CPU Set state can be queried read-only.
+    if args.capture_game:
+        return game_capture.capture_game(
+            args.capture_game,
+            duration=args.duration,
+            interval=args.sample_interval,
+            output_dir=args.output_dir,
+        )
+
+    if not is_admin():
+        LOG_CLI.error("administrator privileges required")
+        return 1
 
     winver = sys.getwindowsversion()
 
@@ -352,7 +409,8 @@ def main() -> int:
         )
         return 1
 
-    if args.apply_affinity:
+    # CPU 0 is a valid affinity target; test against None, not truthiness.
+    if args.apply_affinity is not None:
         if not 0 <= args.apply_affinity <= cpu_count:
             LOG_CLI.error("invalid affinity specified %d", args.apply_affinity)
             return 1
@@ -379,200 +437,16 @@ def main() -> int:
         LOG_CLI.error("failed to validate config")
         return 1
 
-    api_binpaths: dict[Api, str] = {
-        Api.LIBLAVA: "bin\\liblava\\lava-triangle.exe",
-        Api.D3D9: "bin\\D3D9-benchmark.exe",
-    }
+    from affinity_benchmark import run_affinity_benchmark
 
-    api_binpath = api_binpaths[cfg.settings.api]
-    api_binname = os.path.basename(api_binpath)
-
-    if cfg.settings.custom_cpus:
-        # remove duplicates and sort
-        benchmark_cpus = sorted(set(cfg.settings.custom_cpus))
-
-        if not all(0 <= cpu <= cpu_count for cpu in benchmark_cpus):
-            LOG_CLI.error("invalid cpus in custom_cpus array")
-            return 1
-    else:
-        benchmark_cpus = list(range(cpu_count + 1))
-
-    session_directory = f"captures\\AutoGpuAffinity-{time.strftime('%d%m%y%H%M%S')}"
-
-    estimated_time_seconds = (
-        10
-        + cfg.settings.cache_duration
-        + cfg.settings.benchmark_duration
-        + (5 if cfg.msi_afterburner.profile > 0 else 0)
-    ) * len(benchmark_cpus)
-
-    estimated_time = datetime.timedelta(seconds=estimated_time_seconds)
-    finish_time = datetime.datetime.now() + estimated_time
-
-    print(
-        textwrap.dedent(
-            f"""        Session Directory        {session_directory}
-        Cache Duration           {cfg.settings.cache_duration}
-        Benchmark Duration       {cfg.settings.benchmark_duration}
-        Benchmark CPUs           {"All" if not cfg.settings.custom_cpus else ",".join([str(cpu) for cpu in benchmark_cpus])}
-        Subject                  {os.path.splitext(api_binname)[0]}
-        Estimated Time           {estimated_time}
-        Estimated End Time       {finish_time.strftime("%H:%M:%S")}
-        Load Afterburner         {cfg.msi_afterburner.profile > 0}
-        DPC/ISR Logging          {cfg.xperf.enabled}
-        Save ETLs                {cfg.xperf.save_etls}
-        Sync Affinity            {cfg.settings.sync_driver_affinity}
-        """,
-        ),
+    return run_affinity_benchmark(
+        cfg=cfg,
+        hwids_gpu=hwids_gpu,
+        program_dir=Path(full_program_dir),
+        presentmon_binary=presentmon_binary,
+        restart_driver=restart_driver,
+        start_afterburner=start_afterburner,
     )
-
-    if not cfg.settings.skip_confirmation:
-        input("press enter to start benchmarking...")
-
-    subject_args: list[str] = []
-
-    if cfg.settings.api == Api.LIBLAVA:
-        subject_args = [
-            f"--fullscreen={int(cfg.liblava.fullscreen)}",
-            f"--width={cfg.liblava.x_resolution}",
-            f"--height={cfg.liblava.y_resolution}",
-            f"--fps_cap={cfg.liblava.fps_cap}",
-            f"--triple_buffering={int(cfg.liblava.triple_buffering)}",
-        ]
-
-    # this will create all of the required folders
-    os.makedirs(f"{session_directory}\\CSVs", exist_ok=True)
-
-    # stop any existing trace sessions and processes
-    if cfg.xperf.enabled:
-        os.mkdir(f"{session_directory}\\xperf")
-
-        try:
-            subprocess.run(
-                [cfg.xperf.location, "-stop"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        except subprocess.CalledProcessError as e:
-            # ignore if already stopped
-            if e.returncode != 2147946601:
-                LOG_CLI.exception(e)
-                raise
-
-    kill_processes("xperf.exe", api_binname, presentmon_binary)
-
-    for cpu in benchmark_cpus:
-        LOG_CLI.info("benchmarking CPU %d", cpu)
-
-        if apply_affinity(hwids_gpu, cpu) != 0:
-            LOG_CLI.error(f"failed to apply affinity to CPU {cpu}")
-            return 1
-
-        time.sleep(5)
-
-        if (profile := cfg.msi_afterburner.profile) > 0:
-            start_afterburner(cfg.msi_afterburner.location, profile)
-
-        affinity_args: list[str] = []
-        if cfg.settings.sync_driver_affinity:
-            affinity_args.extend(["/affinity", hex(1 << cpu)])
-
-        subprocess.run(
-            ["start", "", *affinity_args, api_binpath, *subject_args],
-            shell=True,
-            check=True,
-        )
-
-        # 5s offset to allow subject to launch
-        time.sleep(5 + cfg.settings.cache_duration)
-
-        if cfg.xperf.enabled:
-            subprocess.run(
-                [cfg.xperf.location, "-on", "base+interrupt+dpc"],
-                check=True,
-            )
-
-        subprocess.run(
-            [
-                f"bin\\PresentMon\\{presentmon_binary}",
-                "-stop_existing_session",
-                "-no_top",
-                "-timed",
-                str(cfg.settings.benchmark_duration),
-                "-process_name",
-                api_binname,
-                "-output_file",
-                f"{session_directory}\\CSVs\\CPU-{cpu}.csv",
-                "-terminate_after_timed",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-
-        if not os.path.exists(f"{session_directory}\\CSVs\\CPU-{cpu}.csv"):
-            LOG_CLI.error(
-                "csv log unsuccessful, this may be due to a missing dependency or windows component",
-            )
-            shutil.rmtree(session_directory)
-            if apply_affinity(hwids_gpu, apply=False) != 0:
-                LOG_CLI.error("failed to reset affinity")
-                return 1
-
-            return 1
-
-        if cfg.xperf.enabled:
-            subprocess.run(
-                [
-                    cfg.xperf.location,
-                    "-d",
-                    f"{session_directory}\\xperf\\CPU-{cpu}.etl",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-
-            try:
-                subprocess.run(
-                    [
-                        cfg.xperf.location,
-                        "-quiet",
-                        "-i",
-                        f"{session_directory}\\xperf\\CPU-{cpu}.etl",
-                        "-o",
-                        f"{session_directory}\\xperf\\CPU-{cpu}.txt",
-                        "-a",
-                        "dpcisr",
-                    ],
-                    check=True,
-                )
-            except subprocess.CalledProcessError:
-                LOG_CLI.error("unable to generate dpcisr report")
-                shutil.rmtree(session_directory)
-                if apply_affinity(hwids_gpu, apply=False) != 0:
-                    LOG_CLI.error("failed to reset affinity")
-                    return 1  # return 1 after anyway
-                return 1
-
-            if not cfg.xperf.save_etls:
-                os.remove(f"{session_directory}\\xperf\\CPU-{cpu}.etl")
-
-        kill_processes("xperf.exe", api_binname, presentmon_binary)
-
-    # cleanup
-    if apply_affinity(hwids_gpu, apply=False) != 0:
-        LOG_CLI.error("failed to reset affinity")
-        return 1
-
-    if os.path.exists("C:\\kernel.etl"):
-        os.remove("C:\\kernel.etl")
-
-    print()  # new line
-    display_results(f"{session_directory}\\CSVs", winver.major >= 10)
-
-    return 0
 
 
 def _main() -> NoReturn:
