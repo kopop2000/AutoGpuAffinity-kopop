@@ -131,7 +131,7 @@ CPU Usage Summing By Module For the Whole Trace
 CPU Usage from 0 us to 90000000 us:
      CPU 0 Usage,      CPU 1 Usage,
      usec      %,      usec      %, Module
-      100   0.01,       200   0.02, "nvlddmkm.sys"
+      100   0.01,       200   0.02, "\\SystemRoot\\System32\\drivers\\nvlddmkm.sys"
        50   0.01,        25   0.00, "Unknown"
 
 Total = 100
@@ -160,6 +160,7 @@ Elapsed Time, >        5 usecs AND <=       10 usecs,      1, or 10.00%
         self.assertEqual(dpc["total_execution_us"], 375)
         self.assertEqual(dpc["mean_execution_us"], 3.75)
         self.assertEqual(dpc["gpu_module_execution_us"], 300)
+        self.assertEqual(dpc["gpu_per_cpu_execution_us"], {"0": 100, "1": 200})
         self.assertEqual(dpc["per_cpu_execution_us"], {"0": 150, "1": 225})
         self.assertEqual(dpc["p95_bucket_upper_us"], 10)
         self.assertEqual(dpc["p99_bucket_upper_us"], 20)
