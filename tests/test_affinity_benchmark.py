@@ -139,7 +139,7 @@ CPU Usage Summing By Module For the Whole Trace
 CPU Usage from 0 us to 90000000 us:
      CPU 0 Usage,      CPU 1 Usage,
      usec      %,      usec      %, Module
-      100   0.01,       200   0.02, "\\SystemRoot\\System32\\drivers\\nvlddmkm.sys"
+      100   0.01,       200   0.02, "\\SystemRoot\\System32\\drivers\nvlddmkm.sys"
        50   0.01,        25   0.00, "Unknown"
 
 Total = 100
@@ -329,10 +329,10 @@ class PresentMonOnlyExecutionTests(unittest.TestCase):
             def fake_presentmon(command, **kwargs):
                 output = Path(command[command.index("-output_file") + 1])
                 output.write_text(
-                    "Application,msBetweenPresents,msBetweenDisplayChange,Dropped\\n"
-                    "lava-triangle.exe,4.0,4.0,0\\n"
-                    "lava-triangle.exe,4.1,4.1,0\\n"
-                    "lava-triangle.exe,3.9,3.9,0\\n",
+                    "Application,msBetweenPresents,msBetweenDisplayChange,Dropped\n"
+                    "lava-triangle.exe,4.0,4.0,0\n"
+                    "lava-triangle.exe,4.1,4.1,0\n"
+                    "lava-triangle.exe,3.9,3.9,0\n",
                     encoding="utf-8",
                 )
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
