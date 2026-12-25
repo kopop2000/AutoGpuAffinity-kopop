@@ -287,11 +287,15 @@ def restore_affinity(
                 value = _decode_registry_data(saved["data"], value_type)
                 winreg.SetValueEx(key, name, 0, value_type, value)
 
-            remaining_values = winreg.QueryInfoKey(key)[1]
+            remaining_subkeys, remaining_values, _ = winreg.QueryInfoKey(key)
             winreg.CloseKey(key)
             key = None
 
-            if not device["key_existed"] and remaining_values == 0:
+            if (
+                not device["key_existed"]
+                and remaining_subkeys == 0
+                and remaining_values == 0
+            ):
                 try:
                     winreg.DeleteKeyEx(
                         winreg.HKEY_LOCAL_MACHINE,
@@ -503,6 +507,7 @@ def _parse_usage_table(section: str) -> dict[str, Any]:
 
         # xperf may quote module labels (notably "Unknown").
         module = raw_module.strip().strip('"').strip("'").strip()
+        module = module.replace("/", "\\\\").rsplit("\\\\", 1)[-1]
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", module):
             continue
         cpu_values: dict[str, int] = {}
@@ -765,6 +770,16 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
             "kind": first["kind"],
             "processors": first["processors"],
             "runs_completed": len(items),
+            "all_etw_reports_parsed": all(
+                str(item.get("etw_parse_status", "")).startswith("parsed")
+                for item in items
+            ),
+            "all_trace_loss_counters_known": all(
+                bool(item.get("trace_loss_known")) for item in items
+            ),
+            "any_etw_trace_loss_detected": any(
+                bool(item.get("trace_loss_detected")) for item in items
+            ),
         }
         metric_keys = (
             "average_present_fps",
