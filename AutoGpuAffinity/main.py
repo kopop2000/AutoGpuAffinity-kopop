@@ -4,6 +4,7 @@ import ctypes
 import datetime
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import NoReturn
 
 import consts
 import framerate
+import game_capture
 import psutil
 import setupapi
 import wmi
@@ -175,35 +177,44 @@ def display_results(csv_directory: str, enable_color: bool) -> None:
     else:
         default = ""
 
-    cpus = sorted([int(file.strip("CPU-.csv")) for file in os.listdir(csv_directory)])
-    num_cpus = len(cpus)
-    # 1 CPUs means no ranking will be done
-    # 2 CPUs means only one metric will be ranked since it can be either or
-    # always leave last place unranked
+    cpu_files: dict[int, str] = {}
+    for filename in os.listdir(csv_directory):
+        match = re.fullmatch(r"CPU-(\d+)\.csv", filename, flags=re.IGNORECASE)
+        if match:
+            cpu_files[int(match.group(1))] = filename
 
-    top_n_values = num_cpus - 1 if num_cpus < 3 else len(colors)
+    if not cpu_files:
+        LOG_CLI.error("no CPU-<id>.csv files found in %s", csv_directory)
+        return
 
-    for cpu in cpus:
-        csv_file = f"CPU-{cpu}.csv"
-
+    for cpu in sorted(cpu_files):
+        csv_file = cpu_files[cpu]
         frametimes: list[float] = []
 
-        with open(f"{csv_directory}\\{csv_file}", encoding="utf-8") as file:
+        with open(os.path.join(csv_directory, csv_file), encoding="utf-8-sig", newline="") as file:
             for row in csv.DictReader(file):
-                # convert key names to lowercase because column names changed in a newer version of PresentMon
-                row_lower = {key.lower(): value for key, value in row.items()}
+                row_lower = {
+                    key.lstrip("\ufeff").lower(): value
+                    for key, value in row.items()
+                    if key is not None and value is not None
+                }
+                ms_between_presents = row_lower.get("msbetweenpresents")
+                if ms_between_presents:
+                    try:
+                        frametimes.append(float(ms_between_presents))
+                    except (TypeError, ValueError):
+                        continue
 
-                if (ms_between_presents := row_lower.get("msbetweenpresents")) is not None:
-                    frametimes.append(float(ms_between_presents))
+        try:
+            fps = framerate.Fps(frametimes)
+        except ValueError:
+            LOG_CLI.warning("no valid frametimes in %s; skipping", csv_file)
+            continue
 
-        fps = framerate.Fps(frametimes)
-
-        # results of current CPU in results dict
         results[str(cpu)] = {
             "maximum": round(fps.maximum(), 2),
             "average": round(fps.average(), 2),
             "minimum": round(fps.minimum(), 2),
-            # negate positive value so that highest negative value will be the lowest absolute value
             "stdev": round(-fps.stdev(), 2),
             **{
                 f"{metric}{value}": round(getattr(fps, metric)(value), 2)
@@ -211,6 +222,13 @@ def display_results(csv_directory: str, enable_color: bool) -> None:
                 for value in (1, 0.1, 0.01, 0.005)
             },
         }
+
+    if not results:
+        LOG_CLI.error("no valid frametime samples found in %s", csv_directory)
+        return
+
+    num_cpus = len(results)
+    top_n_values = num_cpus - 1 if num_cpus < 3 else len(colors)
 
     formatted_results: dict[str, dict[str, str]] = {cpu: {} for cpu in results}
 
@@ -279,6 +297,30 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="assign a single core affinity to graphics drivers",
     )
+    parser.add_argument(
+        "--capture-game",
+        metavar="<process.exe>",
+        type=str,
+        help="capture a running game's PresentMon data and per-CPU parking telemetry (diagnostic only)",
+    )
+    parser.add_argument(
+        "--duration",
+        type=int,
+        default=120,
+        help="capture duration in seconds (default: 120; used with --capture-game)",
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=float,
+        default=0.5,
+        help="CPU/parking sampling interval in seconds (default: 0.5)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default="captures/game-captures",
+        help="directory for game-capture sessions (default: captures/game-captures)",
+    )
 
     return parser.parse_args()
 
@@ -302,14 +344,24 @@ def main() -> int:
         f"AutoGpuAffinity Version {consts.VERSION} - GPLv3\nGitHub - https://github.com/valleyofdoom\n",
     )
 
-    if not is_admin():
-        LOG_CLI.error("administrator privileges required")
-        return 1
-
     full_program_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
     os.chdir(full_program_dir)
 
     args = parse_args()
+
+    # Real-game capture is intentionally diagnostic-only and does not change affinity.
+    # It runs before the administrative check because CPU Set state can be queried read-only.
+    if args.capture_game:
+        return game_capture.capture_game(
+            args.capture_game,
+            duration=args.duration,
+            interval=args.sample_interval,
+            output_dir=args.output_dir,
+        )
+
+    if not is_admin():
+        LOG_CLI.error("administrator privileges required")
+        return 1
 
     winver = sys.getwindowsversion()
 

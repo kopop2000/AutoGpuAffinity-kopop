@@ -5,51 +5,56 @@
 <img src="/assets/img/example-output.png" width="1000">
 
 > [!IMPORTANT]
-> I am not responsible for damage caused to your computer. There is a risk of your GPU driver not responding after restarting it during the tests. A possible fix for this is to set the PCIe link speed to the maximum supported in BIOS.
+> Restarting a GPU driver during the legacy affinity benchmark can temporarily interrupt the display. Use the original sweep only when you understand this risk.
 
 ## Usage
 
-```
-AutoGpuAffinity
-GitHub - https://github.com/valleyofdoom
+\`\`\`text
+AutoGpuAffinity [-h] [--config CONFIG] [--analyze CSV_DIRECTORY]
+                [--apply-affinity CPU] [--capture-game PROCESS.EXE]
+                [--duration SECONDS] [--sample-interval SECONDS]
+                [--output-dir DIRECTORY]
+\`\`\`
 
-usage: AutoGpuAffinity [-h] [--config <config>] [--analyze <csv directory>] [--apply-affinity <cpu>]
+### Real-game diagnostic capture (new test mode)
 
-optional arguments:
-  -h, --help            show this help message and exit
-  --config <config>     path to config file
-  --analyze <csv directory>
-                        analyze csv files from a previous benchmark
-  --apply-affinity <cpu>
-                        assign a single core affinity to graphics drivers
-```
+The new \`--capture-game\` mode records a running game's actual frame presentation alongside CPU telemetry. It does **not** change GPU interrupt affinity, restart the display driver, or terminate unrelated processes.
 
-- Windows Performance Toolkit from the Windows ADK must be installed for DPC/ISR logging with xperf (this is entirely optional)
+1. Launch the game and enter a repeatable scene.
+2. Keep the same graphics settings, cap, resolution, and scene for the entire capture.
+3. Run this from the directory containing \`AutoGpuAffinity.exe\`:
 
-  - [ADK for Windows 8.1+](https://docs.microsoft.com/en-us/windows-hardware/get-started/adk-install)
+   \`\`\`bat
+   AutoGpuAffinity.exe --capture-game deadlock.exe --duration 180 --sample-interval 0.5
+   \`\`\`
 
-  - [ADK for Windows 7](http://download.microsoft.com/download/A/6/A/A6AC035D-DA3F-4F0C-ADA4-37C8E5D34E3D/setup/WinSDKPerformanceToolKit_amd64/wpt_x64.msi)
+4. The session folder contains:
+   - \`presentmon.csv\` — frame presentation data from the bundled PresentMon executable.
+   - \`cpu-telemetry.jsonl\` — per-logical-processor utilisation and CPU Set state samples.
+   - \`metadata.json\` — capture parameters, detected CPU topology, and initial CPU Set state.
+   - \`presentmon-stderr.txt\` — PresentMon diagnostic output.
 
-- Maintain overclock settings with MSI Afterburner throughout the benchmark if applicable
+The CPU Set \`Parked\` bit is the Windows scheduler/power-management parking state. It is **not** a measurement of CPU C-states, clock residency, or effective frequency. The application samples it periodically alongside per-logical-CPU utilisation so it can be correlated with frametime spikes. Windows documents the field in [SYSTEM_CPU_SET_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_cpu_set_information).
 
-  - Save the desired settings to a profile (e.g. profile 1)
+For a first comparison, collect at least three captures of the same repeatable workload. Avoid changing settings or running background benchmarks between captures. Compare the PresentMon data and telemetry together; do not select a winning CPU from a single short run.
 
-  - Configure the path and profile to load in ``config.ini``
+**This first test mode is a recorder, not yet an automated GPU-affinity sweep.** It is intended to establish reliable real-game measurements before comparing affinity candidates. The original automated benchmark still uses its bundled Vulkan/D3D9 workload and is not equivalent to benchmarking an actual game.
 
-- Download and extract the latest release from the [releases tab](https://github.com/valleyofdoom/AutoGpuAffinity/releases)
+### Legacy synthetic benchmark
 
-- Run **AutoGpuAffinity** through the command-line and press enter when ready to start benchmarking
+The original automatic benchmark mode is retained for compatibility. Windows Performance Toolkit from the Windows ADK is required for optional DPC/ISR logging with xperf:
+- [Windows ADK](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install)
 
-- After the tool has benchmarked each core, the GPU affinity will be reset to the Windows default and a table will be displayed with the results. Green values indicate the highest value and yellow indicates the second-highest value for a given metric. The xperf report can be found in the session directory
+Maintain overclock settings with MSI Afterburner throughout the benchmark if applicable. Configure its path and profile in \`config.ini\`.
 
 ## Analyze Old Sessions
 
-CSV logs can be analyzed at any time by passing the folder of CSVs to the ``--analyze`` argument (example below). This is helpful in situations where the user accidently closes the window as the results are displayed.
+CSV logs can be analyzed at any time by passing the folder of CSVs to \`--analyze\`:
 
-```bat
-AutoGpuAffinity --analyze ".\captures\AutoGpuAffinity-170523162424\CSVs\"
-```
+\`\`\`bat
+AutoGpuAffinity.exe --analyze ".\\captures\\AutoGpuAffinity-170523162424\\CSVs\\"
+\`\`\`
 
 ## Standalone Benchmarking
 
-AutoGpuAffinity can be used as a regular benchmark if **custom_cores** is set to a single core in ``config.ini``. If you do not usually configure the GPU driver affinity, the array can be set to ``[0]`` as the graphics kernel typically runs on CPU 0 by default. This results in an automated benchmark that is completely independent to benchmarking the GPU driver affinity. Keep in mind that AutoGpuAffinity resets the affinity policy to the default Windows state once the benchmark has ended (which is no specified affinity) so don't forget to reconfigure your affinity policy afterwards again if applicable.
+AutoGpuAffinity can be used as a regular benchmark if \`custom_cpus\` is set to a single core in \`config.ini\`. This synthetic workload is useful for diagnostics, but does not replace real-game capture.
