@@ -10,7 +10,9 @@ from affinity_benchmark import (
     build_candidates,
     parse_dpcisr_report,
     parse_kernel_logger_stats,
+    _write_summary,
 )
+from config import Config
 
 
 def topology():
@@ -230,6 +232,51 @@ class PresentMonTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 analyze_presentmon_csv(path)
+
+
+class PresentMonOnlySummaryTests(unittest.TestCase):
+    def test_summary_marks_etw_as_unavailable_not_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session_dir = Path(directory)
+            records = [{
+                "candidate_id": "LP00",
+                "kind": "single",
+                "processors": [0],
+                "repeat": 1,
+                "etw_enabled": False,
+                "average_present_fps": 240.0,
+                "p95_present_frametime_ms": 4.2,
+                "p99_present_frametime_ms": 5.1,
+                "p999_present_frametime_ms": 7.0,
+                "one_percent_low_fps": 190.0,
+                "zero_point_one_percent_low_fps": 150.0,
+                "average_display_change_fps": 239.0,
+            }]
+            summary = _write_summary(session_dir, records)
+            saved = __import__("json").loads(
+                (session_dir / "summary.json").read_text(encoding="utf-8")
+            )
+
+        row = summary[0]
+        self.assertFalse(row["etw_enabled"])
+        self.assertIsNone(row["all_etw_reports_parsed"])
+        self.assertIsNone(row["all_trace_loss_counters_known"])
+        self.assertIsNone(row["any_etw_trace_loss_detected"])
+        self.assertIsNone(row["median_dpc_event_count"])
+        self.assertFalse(saved["etw_enabled"])
+        self.assertIn("not collected", saved["note"])
+
+
+class PresentMonOnlyConfigTests(unittest.TestCase):
+    def test_packaged_config_does_not_require_xperf(self):
+        config_path = Path(__file__).resolve().parents[1] / "AutoGpuAffinity" / "config.ini"
+        cfg = Config(str(config_path))
+        self.assertFalse(cfg.xperf.enabled)
+        self.assertEqual(cfg.settings.cache_duration, 5)
+        self.assertEqual(cfg.settings.benchmark_duration, 90)
+        self.assertEqual(cfg.settings.benchmark_repeats, 3)
+        self.assertTrue(cfg.settings.include_smt_pairs)
+        self.assertEqual(cfg.validate_config(), 0)
 
 
 if __name__ == "__main__":
