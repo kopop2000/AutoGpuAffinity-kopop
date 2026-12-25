@@ -437,8 +437,15 @@ def _run_command(
 
 
 def _start_etw(xperf_path: Path, run_dir: Path) -> None:
+    # Fixed buffer pool makes capacity consistent across all candidate captures.
+    # 64 x 256-KB buffers reserve 16 MB for the kernel trace.
     _run_command(
-        [str(xperf_path), "-on", "base+interrupt+dpc"],
+        [
+            str(xperf_path), "-on", "base+interrupt+dpc",
+            "-BufferSize", "256",
+            "-MinBuffers", "64",
+            "-MaxBuffers", "64",
+        ],
         timeout=30,
         stdout_path=run_dir / "xperf-start.txt",
     )
@@ -540,6 +547,54 @@ def _bucket_upper_for_percentile(bins: list[dict[str, Any]], percentile: float) 
         if accumulated >= target:
             return int(item["upper_us"])
     return int(bins[-1]["upper_us"]) if bins else None
+
+
+def parse_kernel_logger_stats(output: str) -> dict[str, int | None]:
+    """Parse NT Kernel Logger buffer counters from xperf -loggers output."""
+    blocks = re.split(r"(?=Logger\\s+Name\\s*:)", output, flags=re.IGNORECASE)
+    block = next(
+        (
+            item for item in blocks
+            if re.search(
+                r"Logger\\s+Name\\s*:\\s*(?:NT Kernel Logger|Circular Kernel Context Logger)",
+                item,
+                flags=re.IGNORECASE,
+            )
+        ),
+        "",
+    )
+    if not block:
+        return {}
+
+    def read(label: str) -> int | None:
+        match = re.search(
+            rf"(?m)^\\s*{label}\\s*:\\s*([\\d,]+)",
+            block,
+            flags=re.IGNORECASE,
+        )
+        return int(match.group(1).replace(",", "")) if match else None
+
+    return {
+        "buffer_size_kb": read("Buffer Size"),
+        "minimum_buffers": read("Minimum Buffers"),
+        "maximum_buffers": read("Maximum Buffers"),
+        "number_buffers": read("Number of Buffers"),
+        "free_buffers": read("Free Buffers"),
+        "buffers_written": read("Buffers Written"),
+        "events_lost": read("Events Lost"),
+        "log_buffers_lost": read("Log Buffers Lost"),
+        "real_time_buffers_lost": read("Real Time Buffers Lost"),
+    }
+
+
+def query_kernel_logger_stats(xperf_path: Path, output_path: Path) -> dict[str, int | None]:
+    result = _run_command([str(xperf_path), "-loggers"], timeout=30)
+    output = (result.stdout or "") + "\\n" + (result.stderr or "")
+    output_path.write_text(output, encoding="utf-8", errors="replace")
+    stats = parse_kernel_logger_stats(output)
+    if not stats:
+        LOG.warning("Could not parse NT Kernel Logger counters from xperf -loggers output.")
+    return stats
 
 
 def _parse_lost_counter(report_text: str, patterns: tuple[str, ...]) -> int | None:
@@ -720,6 +775,7 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
             "isr_gpu_module_execution_us",
             "trace_lost_events",
             "trace_lost_buffers",
+            "trace_realtime_lost_buffers",
         )
         for key in metric_keys:
             values = [item.get(key) for item in items]
@@ -815,6 +871,10 @@ def run_affinity_benchmark(
     if not hwids_gpu:
         raise RuntimeError("No GPU PnP device IDs were discovered.")
 
+    # Check before any recovery action: never restart the GPU while another
+    # tool owns the kernel ETW logger.
+    check_xperf_idle(xperf_path)
+
     captures_root = program_dir / "captures"
     pending = find_pending_backups(captures_root)
     if pending:
@@ -830,9 +890,6 @@ def run_affinity_benchmark(
             raise RuntimeError("Benchmark aborted; pending GPU affinity recovery was declined.")
         recover_pending_backup(pending[0], restart_driver)
         print("[RECOVERY] Saved GPU affinity settings restored.")
-
-    # Check before changing registry values; never stop a trace owned by another tool.
-    check_xperf_idle(xperf_path)
 
     cpu_sets = game_capture.query_system_cpu_sets()
     selected = cfg.settings.custom_cpus or None
@@ -883,6 +940,9 @@ def run_affinity_benchmark(
             "sync_driver_affinity": False,
             "xperf": str(xperf_path),
             "save_etls": cfg.xperf.save_etls,
+            "xperf_buffer_size_kb": 256,
+            "xperf_min_buffers": 64,
+            "xperf_max_buffers": 64,
             "subject": str(subject),
             "subject_args": subject_args,
         },
@@ -1003,6 +1063,15 @@ def run_affinity_benchmark(
                         check=False,
                     )
 
+                logger_stats: dict[str, int | None] = {}
+                try:
+                    logger_stats = query_kernel_logger_stats(
+                        xperf_path,
+                        run_dir / "xperf-live-kernel-logger.txt",
+                    )
+                except Exception as exc:
+                    LOG.warning("Unable to query live ETW loss counters: %s", exc)
+
                 _stop_etw(xperf_path, etl_path, run_dir)
                 active_trace = False
                 active_etl_path = None
@@ -1031,6 +1100,31 @@ def run_affinity_benchmark(
                 )
                 trace_lost_buffers = _parse_lost_counter(
                     trace_stats_text, (r"buffers?\s+lost", r"lost\s+buffers?")
+                )
+                trace_lost_events = (
+                    logger_stats.get("events_lost")
+                    if logger_stats.get("events_lost") is not None
+                    else trace_lost_events
+                )
+                trace_lost_buffers = (
+                    logger_stats.get("log_buffers_lost")
+                    if logger_stats.get("log_buffers_lost") is not None
+                    else trace_lost_buffers
+                )
+                trace_realtime_lost_buffers = logger_stats.get("real_time_buffers_lost")
+                trace_loss_known = (
+                    trace_lost_events is not None
+                    and trace_lost_buffers is not None
+                    and trace_realtime_lost_buffers is not None
+                )
+                trace_loss_detected = any(
+                    int(value) > 0
+                    for value in (
+                        trace_lost_events,
+                        trace_lost_buffers,
+                        trace_realtime_lost_buffers,
+                    )
+                    if value is not None
                 )
 
                 _run_command(
@@ -1075,6 +1169,10 @@ def run_affinity_benchmark(
                     "isr_gpu_per_cpu_execution_us": isr.get("gpu_per_cpu_execution_us", {}),
                     "trace_lost_events": trace_lost_events,
                     "trace_lost_buffers": trace_lost_buffers,
+                    "trace_realtime_lost_buffers": trace_realtime_lost_buffers,
+                    "trace_loss_known": trace_loss_known,
+                    "trace_loss_detected": trace_loss_detected,
+                    "xperf_kernel_logger_stats": logger_stats,
                     "trace_stats": str(trace_stats_path.relative_to(session_dir)),
                     "etw_parse_status": parse_status,
                     "presentmon_csv": str(csv_path.relative_to(session_dir)),
