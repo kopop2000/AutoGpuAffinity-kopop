@@ -1,18 +1,24 @@
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "AutoGpuAffinity"))
 from affinity_benchmark import (
+    Candidate,
     affinity_mask,
     analyze_presentmon_csv,
     build_candidates,
+    run_affinity_benchmark,
     parse_dpcisr_report,
     parse_kernel_logger_stats,
     _write_summary,
 )
-from config import Config
+from config import Api, Config
 
 
 def topology():
@@ -277,6 +283,108 @@ class PresentMonOnlyConfigTests(unittest.TestCase):
         self.assertEqual(cfg.settings.benchmark_repeats, 3)
         self.assertTrue(cfg.settings.include_smt_pairs)
         self.assertEqual(cfg.validate_config(), 0)
+
+
+class PresentMonOnlyExecutionTests(unittest.TestCase):
+    def test_benchmark_runs_without_touching_xperf(self):
+        class RunningProcess:
+            def poll(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            presentmon_dir = root / "bin" / "PresentMon"
+            subject_dir = root / "bin" / "liblava"
+            presentmon_dir.mkdir(parents=True)
+            subject_dir.mkdir(parents=True)
+            (presentmon_dir / "PresentMon-test-x64.exe").write_bytes(b"test")
+            (subject_dir / "lava-triangle.exe").write_bytes(b"test")
+
+            cfg = SimpleNamespace(
+                settings=SimpleNamespace(
+                    sync_driver_affinity=False,
+                    custom_cpus=[0],
+                    include_smt_pairs=False,
+                    cache_duration=0,
+                    benchmark_duration=10,
+                    benchmark_repeats=1,
+                    skip_confirmation=True,
+                    api=Api.LIBLAVA,
+                ),
+                xperf=SimpleNamespace(
+                    enabled=False,
+                    location=str(root / "missing" / "xperf.exe"),
+                    save_etls=False,
+                ),
+                msi_afterburner=SimpleNamespace(profile=0),
+                liblava=SimpleNamespace(
+                    fullscreen=False,
+                    x_resolution=800,
+                    y_resolution=600,
+                    fps_cap=0,
+                    triple_buffering=False,
+                ),
+            )
+
+            def fake_presentmon(command, **kwargs):
+                output = Path(command[command.index("-output_file") + 1])
+                output.write_text(
+                    "Application,msBetweenPresents,msBetweenDisplayChange,Dropped\\n"
+                    "lava-triangle.exe,4.0,4.0,0\\n"
+                    "lava-triangle.exe,4.1,4.1,0\\n"
+                    "lava-triangle.exe,3.9,3.9,0\\n",
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            no_xperf = AssertionError("Xperf must not be called in PresentMon-only mode")
+            with (
+                patch("affinity_benchmark.game_capture.query_system_cpu_sets", return_value=[
+                    {"group": 0, "logical_processor_index": 0, "core_index": 0}
+                ]),
+                patch("affinity_benchmark.snapshot_affinity", return_value={
+                    "schema_version": 1, "devices": []
+                }),
+                patch("affinity_benchmark.write_affinity_journal"),
+                patch("affinity_benchmark.find_pending_backups", return_value=[]),
+                patch("affinity_benchmark.apply_affinity"),
+                patch("affinity_benchmark.restore_affinity"),
+                patch("affinity_benchmark.restart_driver", create=True),
+                patch("affinity_benchmark.subprocess.Popen", return_value=RunningProcess()),
+                patch("affinity_benchmark.subprocess.run", side_effect=fake_presentmon),
+                patch("affinity_benchmark.time.sleep"),
+                patch("affinity_benchmark._terminate_process"),
+                patch("affinity_benchmark.check_xperf_idle", side_effect=no_xperf) as check_xperf,
+                patch("affinity_benchmark._start_etw", side_effect=no_xperf) as start_etw,
+                patch("affinity_benchmark._stop_etw", side_effect=no_xperf) as stop_etw,
+                patch("affinity_benchmark.query_kernel_logger_stats", side_effect=no_xperf) as query_logger,
+                patch("affinity_benchmark._run_command", side_effect=no_xperf) as run_command,
+            ):
+                result = run_affinity_benchmark(
+                    cfg=cfg,
+                    hwids_gpu=["PCI\\VEN_10DE&DEV_TEST"],
+                    program_dir=root,
+                    presentmon_binary="PresentMon-test-x64.exe",
+                    restart_driver=lambda _hwid: 0,
+                    start_afterburner=lambda _path, _profile: None,
+                )
+
+            self.assertEqual(result, 0)
+            session_dirs = list((root / "captures").glob("AutoGpuAffinity-*"))
+            self.assertEqual(len(session_dirs), 1)
+            session = session_dirs[0]
+            summary = json.loads((session / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["etw_enabled"], False)
+            self.assertEqual(len(summary["runs"]), 1)
+            self.assertEqual(summary["runs"][0]["etw_enabled"], False)
+            self.assertIsNone(summary["runs"][0]["dpc_event_count"])
+            self.assertTrue((session / "LP00" / "run-01" / "presentmon.csv").is_file())
+            self.assertFalse((session / "LP00" / "run-01" / "kernel.etl").exists())
+            check_xperf.assert_not_called()
+            start_etw.assert_not_called()
+            stop_etw.assert_not_called()
+            query_logger.assert_not_called()
+            run_command.assert_not_called()
 
 
 if __name__ == "__main__":
