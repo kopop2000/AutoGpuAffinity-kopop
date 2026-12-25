@@ -99,8 +99,8 @@ CPU Usage Summing By Module For the Whole Trace
 CPU Usage from 0 us to 90000000 us:
      CPU 0 Usage,      CPU 1 Usage,
      usec      %,      usec      %, Module
-      100   0.01,       200   0.02, nvlddmkm.sys
-       50   0.01,        25   0.00, ntoskrnl.exe
+      100   0.01,       200   0.02, "nvlddmkm.sys"
+       50   0.01,        25   0.00, "Unknown"
 
 Total = 100
 Elapsed Time, >        0 usecs AND <=       10 usecs,     95, or 95.00%
