@@ -1,8 +1,8 @@
-"""Automated GPU interrupt-affinity benchmark with repeatable PresentMon and ETW captures.
+"""Automated GPU interrupt-affinity benchmark with repeatable PresentMon captures.
 
 The runner tests every selected logical processor individually, then each SMT sibling
 pair. Registry state is journaled before changes and restored in a finally block.
-Each repetition gets its own PresentMon CSV and xperf DPC/ISR trace/report.
+PresentMon is required; xperf ETW DPC/ISR tracing is optional.
 """
 from __future__ import annotations
 
@@ -770,15 +770,21 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
             "kind": first["kind"],
             "processors": first["processors"],
             "runs_completed": len(items),
-            "all_etw_reports_parsed": all(
-                str(item.get("etw_parse_status", "")).startswith("parsed")
-                for item in items
+            "etw_enabled": bool(first.get("etw_enabled", False)),
+            "all_etw_reports_parsed": (
+                all(
+                    str(item.get("etw_parse_status", "")).startswith("parsed")
+                    for item in items
+                )
+                if first.get("etw_enabled", False) else None
             ),
-            "all_trace_loss_counters_known": all(
-                bool(item.get("trace_loss_known")) for item in items
+            "all_trace_loss_counters_known": (
+                all(bool(item.get("trace_loss_known")) for item in items)
+                if first.get("etw_enabled", False) else None
             ),
-            "any_etw_trace_loss_detected": any(
-                bool(item.get("trace_loss_detected")) for item in items
+            "any_etw_trace_loss_detected": (
+                any(bool(item.get("trace_loss_detected")) for item in items)
+                if first.get("etw_enabled", False) else None
             ),
         }
         metric_keys = (
@@ -842,10 +848,13 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
         summary_path,
         {
             "generated_local": dt.datetime.now().astimezone().isoformat(),
+            "etw_enabled": any(bool(item.get("etw_enabled")) for item in run_records),
             "note": (
                 "DPC/ISR values are execution durations from xperf ETW. "
                 "The dpcisr action does not measure time waiting in the DPC queue. "
                 "P95/P99 are histogram bucket upper bounds, not exact event percentiles."
+                if any(bool(item.get("etw_enabled")) for item in run_records)
+                else "PresentMon-only run: DPC/ISR and ETW trace-loss metrics were not collected; blank DPC/ISR fields are unavailable measurements, not zero."
             ),
             "candidates": summary,
             "runs": run_records,
@@ -884,26 +893,25 @@ def run_affinity_benchmark(
     restart_driver: Callable[[str], int],
     start_afterburner: Callable[[str, int], None],
 ) -> int:
-    if not cfg.xperf.enabled:
-        raise RuntimeError(
-            "Benchmark Lab requires xperf DPC/ISR tracing. Set [xperf] enabled=true in config.ini."
-        )
     if cfg.settings.sync_driver_affinity:
         raise RuntimeError(
             "Benchmark Lab requires sync_driver_affinity=false so the test process remains unrestricted."
         )
-    xperf_path = Path(cfg.xperf.location)
-    if not xperf_path.is_file():
-        raise FileNotFoundError(f"xperf.exe not found: {xperf_path}")
+    etw_enabled = bool(cfg.xperf.enabled)
+    xperf_path = Path(cfg.xperf.location) if etw_enabled else None
+    if etw_enabled and (xperf_path is None or not xperf_path.is_file()):
+        raise FileNotFoundError(f"xperf.exe not found: {cfg.xperf.location}")
     presentmon_path = program_dir / "bin" / "PresentMon" / presentmon_binary
     if not presentmon_path.is_file():
         raise FileNotFoundError(f"PresentMon executable not found: {presentmon_path}")
     if not hwids_gpu:
         raise RuntimeError("No GPU PnP device IDs were discovered.")
 
-    # Check before any recovery action: never restart the GPU while another
-    # tool owns the kernel ETW logger.
-    check_xperf_idle(xperf_path)
+    # Only inspect/claim the NT Kernel Logger when optional ETW collection is enabled.
+    # PresentMon-only mode never starts, queries, or stops an ETW session.
+    if etw_enabled:
+        assert xperf_path is not None
+        check_xperf_idle(xperf_path)
 
     captures_root = program_dir / "captures"
     pending = find_pending_backups(captures_root)
@@ -968,19 +976,22 @@ def run_affinity_benchmark(
             "repeats_per_candidate": cfg.settings.benchmark_repeats,
             "include_smt_pairs": cfg.settings.include_smt_pairs,
             "sync_driver_affinity": False,
-            "xperf": str(xperf_path),
-            "save_etls": cfg.xperf.save_etls,
-            "xperf_buffer_size_kb": 256,
-            "xperf_min_buffers": 64,
-            "xperf_max_buffers": 64,
+            "collection_mode": "presentmon+etw" if etw_enabled else "presentmon-only",
+            "xperf": str(xperf_path) if xperf_path is not None else None,
+            "save_etls": bool(cfg.xperf.save_etls) if etw_enabled else False,
+            "xperf_buffer_size_kb": 256 if etw_enabled else None,
+            "xperf_min_buffers": 64 if etw_enabled else None,
+            "xperf_max_buffers": 64 if etw_enabled else None,
             "subject": str(subject),
             "subject_args": subject_args,
         },
         "candidates": [asdict(candidate) for candidate in candidates],
         "affinity_backup": str(backup_path),
         "note": (
-            "DPC/ISR report values are execution durations. Queue-wait latency is not "
+            "DPC/ISR values are execution durations. Queue-wait latency is not "
             "measured by the xperf dpcisr summary."
+            if etw_enabled
+            else "PresentMon-only mode. DPC/ISR, ETW traces, and ETW loss counters are not collected."
         ),
     }
     _atomic_json(session_dir / "manifest.json", manifest)
@@ -1005,12 +1016,15 @@ def run_affinity_benchmark(
         f"Per candidate: {cfg.settings.benchmark_repeats} x "
         f"{cfg.settings.benchmark_duration}s; warm-up {cfg.settings.cache_duration}s"
     )
-    print(f"PresentMon + xperf DPC/ISR captures: {total_runs}")
+    mode_label = "PresentMon + xperf DPC/ISR" if etw_enabled else "PresentMon-only"
+    print(f"{mode_label} captures: {total_runs}")
     print(f"Estimated minimum time excluding extra tool/driver overhead: {dt.timedelta(seconds=estimated_seconds)}")
     print("The benchmark process remains unrestricted by CPU affinity (sync_driver_affinity=false).")
     print(f"Registry backup: {backup_path}")
+    if not etw_enabled:
+        print("ETW is disabled: no Xperf executable or Windows Performance Toolkit is required.")
     if not cfg.settings.skip_confirmation:
-        print("Press Enter to begin; Ctrl+C attempts ETW stop and affinity restoration.")
+        print("Press Enter to begin; Ctrl+C attempts trace cleanup (when enabled) and affinity restoration.")
         try:
             input()
         except KeyboardInterrupt:
@@ -1101,18 +1115,66 @@ def run_affinity_benchmark(
                         check=False,
                     )
 
-                logger_stats: dict[str, int | None] = {}
-                try:
-                    logger_stats = query_kernel_logger_stats(
-                        xperf_path,
-                        run_dir / "xperf-live-kernel-logger.txt",
-                    )
-                except Exception as exc:
-                    LOG.warning("Unable to query live ETW loss counters: %s", exc)
+                print(
+                    f"  Run {repeat}/{cfg.settings.benchmark_repeats}: "
+                    f"{cfg.settings.benchmark_duration}s PresentMon"
+                    + (" + ETW" if etw_enabled else "")
+                )
+                if etw_enabled:
+                    assert xperf_path is not None
+                    active_etl_path = etl_path
+                    active_run_dir = run_dir
+                    _start_etw(xperf_path, run_dir)
+                    active_trace = True
 
-                _stop_etw(xperf_path, etl_path, run_dir)
-                active_trace = False
-                active_etl_path = None
+                pm_command = [
+                    str(presentmon_path),
+                    "-no_top",
+                    "-timed",
+                    str(cfg.settings.benchmark_duration),
+                    "-process_name",
+                    subject.name,
+                    "-output_file",
+                    str(csv_path),
+                    "-terminate_after_timed",
+                    "-session_name",
+                    f"AGAB_{session_stamp.replace('-', '')}_{index:02d}_{repeat:02d}",
+                ]
+                with pm_stderr.open("w", encoding="utf-8", errors="replace") as error_file:
+                    pm_result = subprocess.run(
+                        pm_command,
+                        cwd=str(presentmon_path.parent),
+                        stdout=subprocess.DEVNULL,
+                        stderr=error_file,
+                        timeout=int(cfg.settings.benchmark_duration) + 60,
+                        check=False,
+                    )
+
+                logger_stats: dict[str, int | None] = {}
+                trace_lost_events: int | None = None
+                trace_lost_buffers: int | None = None
+                trace_realtime_lost_buffers: int | None = None
+                trace_loss_known: bool | None = None
+                trace_loss_detected: bool | None = None
+                trace_stats_path: Path | None = None
+                etw: dict[str, Any] = {"dpc": {}, "isr": {}}
+                parse_status = "not_collected"
+
+                if etw_enabled:
+                    assert xperf_path is not None
+                    try:
+                        logger_stats = query_kernel_logger_stats(
+                            xperf_path,
+                            run_dir / "xperf-live-kernel-logger.txt",
+                        )
+                    except Exception as exc:
+                        LOG.warning("Unable to query live ETW loss counters: %s", exc)
+
+                    _stop_etw(xperf_path, etl_path, run_dir)
+                    active_trace = False
+                    active_etl_path = None
+                    active_run_dir = None
+
                 if pm_result.returncode != 0:
                     raise RuntimeError(
                         f"PresentMon failed for {candidate.candidate_id} run {repeat} "
@@ -1120,63 +1182,66 @@ def run_affinity_benchmark(
                     )
                 if not csv_path.is_file() or csv_path.stat().st_size == 0:
                     raise RuntimeError(f"PresentMon did not create valid data: {csv_path}")
-                if not etl_path.is_file() or etl_path.stat().st_size == 0:
-                    raise RuntimeError(f"xperf did not create an ETL trace: {etl_path}")
 
-                trace_stats_path = run_dir / "tracestats.txt"
-                _run_command(
-                    [
-                        str(xperf_path), "-i", str(etl_path), "-o",
-                        str(trace_stats_path), "-a", "tracestats", "-timespan", "actual",
-                    ],
-                    timeout=120,
-                    stdout_path=run_dir / "xperf-tracestats-generation.txt",
-                )
-                trace_stats_text = trace_stats_path.read_text(encoding="utf-8", errors="replace")
-                trace_lost_events = _parse_lost_counter(
-                    trace_stats_text, (r"events?\s+lost", r"lost\s+events?")
-                )
-                trace_lost_buffers = _parse_lost_counter(
-                    trace_stats_text, (r"buffers?\s+lost", r"lost\s+buffers?")
-                )
-                trace_lost_events = (
-                    logger_stats.get("events_lost")
-                    if logger_stats.get("events_lost") is not None
-                    else trace_lost_events
-                )
-                trace_lost_buffers = (
-                    logger_stats.get("log_buffers_lost")
-                    if logger_stats.get("log_buffers_lost") is not None
-                    else trace_lost_buffers
-                )
-                trace_realtime_lost_buffers = logger_stats.get("real_time_buffers_lost")
-                trace_loss_known = (
-                    trace_lost_events is not None
-                    and trace_lost_buffers is not None
-                    and trace_realtime_lost_buffers is not None
-                )
-                trace_loss_detected = any(
-                    int(value) > 0
-                    for value in (
-                        trace_lost_events,
-                        trace_lost_buffers,
-                        trace_realtime_lost_buffers,
+                if etw_enabled:
+                    assert xperf_path is not None
+                    if not etl_path.is_file() or etl_path.stat().st_size == 0:
+                        raise RuntimeError(f"xperf did not create an ETL trace: {etl_path}")
+
+                    trace_stats_path = run_dir / "tracestats.txt"
+                    _run_command(
+                        [
+                            str(xperf_path), "-i", str(etl_path), "-o",
+                            str(trace_stats_path), "-a", "tracestats", "-timespan", "actual",
+                        ],
+                        timeout=120,
+                        stdout_path=run_dir / "xperf-tracestats-generation.txt",
                     )
-                    if value is not None
-                )
+                    trace_stats_text = trace_stats_path.read_text(encoding="utf-8", errors="replace")
+                    trace_lost_events = _parse_lost_counter(
+                        trace_stats_text, (r"events?\s+lost", r"lost\s+events?")
+                    )
+                    trace_lost_buffers = _parse_lost_counter(
+                        trace_stats_text, (r"buffers?\s+lost", r"lost\s+buffers?")
+                    )
+                    trace_lost_events = (
+                        logger_stats.get("events_lost")
+                        if logger_stats.get("events_lost") is not None
+                        else trace_lost_events
+                    )
+                    trace_lost_buffers = (
+                        logger_stats.get("log_buffers_lost")
+                        if logger_stats.get("log_buffers_lost") is not None
+                        else trace_lost_buffers
+                    )
+                    trace_realtime_lost_buffers = logger_stats.get("real_time_buffers_lost")
+                    trace_loss_known = (
+                        trace_lost_events is not None
+                        and trace_lost_buffers is not None
+                        and trace_realtime_lost_buffers is not None
+                    )
+                    trace_loss_detected = any(
+                        int(value) > 0
+                        for value in (
+                            trace_lost_events,
+                            trace_lost_buffers,
+                            trace_realtime_lost_buffers,
+                        )
+                        if value is not None
+                    )
 
-                _run_command(
-                    [str(xperf_path), "-i", str(etl_path), "-o", str(report_path), "-a", "dpcisr"],
-                    timeout=120,
-                    stdout_path=run_dir / "xperf-report-generation.txt",
-                )
-                report_text = report_path.read_text(encoding="utf-8", errors="replace")
-                try:
-                    etw = parse_dpcisr_report(report_text)
-                    parse_status = "parsed"
-                except ValueError as exc:
-                    etw = {"dpc": {}, "isr": {}}
-                    parse_status = f"raw_report_only: {exc}"
+                    _run_command(
+                        [str(xperf_path), "-i", str(etl_path), "-o", str(report_path), "-a", "dpcisr"],
+                        timeout=120,
+                        stdout_path=run_dir / "xperf-report-generation.txt",
+                    )
+                    report_text = report_path.read_text(encoding="utf-8", errors="replace")
+                    try:
+                        etw = parse_dpcisr_report(report_text)
+                        parse_status = "parsed"
+                    except ValueError as exc:
+                        etw = {"dpc": {}, "isr": {}}
+                        parse_status = f"raw_report_only: {exc}"
 
                 frame = analyze_presentmon_csv(csv_path)
                 dpc = etw.get("dpc", {})
@@ -1188,6 +1253,7 @@ def run_affinity_benchmark(
                     "group": candidate.group,
                     "core_index": candidate.core_index,
                     "repeat": repeat,
+                    "etw_enabled": etw_enabled,
                     **frame,
                     "dpc_event_count": dpc.get("event_count"),
                     "dpc_total_execution_us": dpc.get("total_execution_us"),
@@ -1212,27 +1278,52 @@ def run_affinity_benchmark(
                     "trace_realtime_lost_buffers": trace_realtime_lost_buffers,
                     "trace_loss_known": trace_loss_known,
                     "trace_loss_detected": trace_loss_detected,
-                    "xperf_kernel_logger_stats": logger_stats,
-                    "trace_stats": str(trace_stats_path.relative_to(session_dir)),
+                    "xperf_kernel_logger_stats": logger_stats if etw_enabled else None,
+                    "trace_stats": (
+                        str(trace_stats_path.relative_to(session_dir))
+                        if trace_stats_path is not None else None
+                    ),
                     "etw_parse_status": parse_status,
                     "presentmon_csv": str(csv_path.relative_to(session_dir)),
-                    "dpcisr_report": str(report_path.relative_to(session_dir)),
-                    "etl": str(etl_path.relative_to(session_dir)) if cfg.xperf.save_etls else None,
+                    "dpcisr_report": (
+                        str(report_path.relative_to(session_dir)) if etw_enabled else None
+                    ),
+                    "etl": (
+                        str(etl_path.relative_to(session_dir))
+                        if etw_enabled and cfg.xperf.save_etls else None
+                    ),
                 }
                 run_records.append(record)
-                _atomic_json(run_dir / "metrics.json", {"presentmon": frame, "etw": etw, "record": record})
-                if not cfg.xperf.save_etls:
-                    etl_path.unlink(missing_ok=True)
-                print(
-                    f"    Avg {frame['average_present_fps']:.2f} FPS | "
-                    f"P99 {frame['p99_present_frametime_ms']:.3f} ms | "
-                    f"DPC {dpc.get('event_count', 'n/a')} events | "
-                    f"DPC P99 <= {dpc.get('p99_bucket_upper_us', 'n/a')} us, "
-                    f"max bucket <= {dpc.get('max_nonempty_bucket_upper_us', 'n/a')} us | "
-                    f"GPU DPC {dpc.get('gpu_module_execution_us', 'n/a')} us | "
-                    f"ETW loss {trace_lost_events if trace_lost_events is not None else 'unknown'} | "
-                    f"{parse_status}"
+                _atomic_json(
+                    run_dir / "metrics.json",
+                    {
+                        "collection_mode": "presentmon+etw" if etw_enabled else "presentmon-only",
+                        "presentmon": frame,
+                        "etw": etw if etw_enabled else None,
+                        "record": record,
+                    },
                 )
+                if etw_enabled and not cfg.xperf.save_etls:
+                    etl_path.unlink(missing_ok=True)
+
+                if etw_enabled:
+                    print(
+                        f"    Avg {frame['average_present_fps']:.2f} FPS | "
+                        f"P99 {frame['p99_present_frametime_ms']:.3f} ms | "
+                        f"DPC {dpc.get('event_count', 'n/a')} events | "
+                        f"DPC P99 <= {dpc.get('p99_bucket_upper_us', 'n/a')} us | "
+                        f"GPU DPC {dpc.get('gpu_module_execution_us', 'n/a')} us | "
+                        f"ETW loss {trace_lost_events if trace_lost_events is not None else 'unknown'} | "
+                        f"{parse_status}"
+                    )
+                else:
+                    print(
+                        f"    Avg {frame['average_present_fps']:.2f} FPS | "
+                        f"P95 {frame['p95_present_frametime_ms']:.3f} ms | "
+                        f"P99 {frame['p99_present_frametime_ms']:.3f} ms | "
+                        f"1% Low {frame['one_percent_low_fps']:.2f} FPS | "
+                        f"0.1% Low {frame['zero_point_one_percent_low_fps']:.2f} FPS"
+                    )
 
             _terminate_process(benchmark_process)
             benchmark_process = None
@@ -1255,7 +1346,7 @@ def run_affinity_benchmark(
         manifest["failure"] = str(exc)
         LOG.exception("Benchmark failed; attempting cleanup and affinity restoration.")
     finally:
-        if active_trace:
+        if active_trace and xperf_path is not None:
             try:
                 if active_etl_path is not None and active_run_dir is not None:
                     _stop_etw(xperf_path, active_etl_path, active_run_dir)
@@ -1308,6 +1399,9 @@ def run_affinity_benchmark(
 
     print(f"\nBenchmark completed. Results: {session_dir}")
     print("Summary: summary.csv and summary.json")
-    print("Each repetition has its own PresentMon CSV, DPC/ISR report, and optional ETL.")
-    print("DPC/ISR metrics are execution-duration measurements; queue-wait latency is not measured.")
+    if etw_enabled:
+        print("Each repetition has its own PresentMon CSV, DPC/ISR report, and optional ETL.")
+        print("DPC/ISR metrics are execution-duration measurements; queue-wait latency is not measured.")
+    else:
+        print("Each repetition has its own PresentMon CSV and metrics.json. No Xperf/ETW files were collected.")
     return 0
