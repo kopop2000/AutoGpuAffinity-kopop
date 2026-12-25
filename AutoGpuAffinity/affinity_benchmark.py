@@ -541,6 +541,18 @@ def _bucket_upper_for_percentile(bins: list[dict[str, Any]], percentile: float) 
     return int(bins[-1]["upper_us"]) if bins else None
 
 
+def _parse_lost_counter(report_text: str, patterns: tuple[str, ...]) -> int | None:
+    for pattern in patterns:
+        match = re.search(
+            pattern + r"\s*[:=]?\s*([\d,]+)",
+            report_text,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            return int(match.group(1).replace(",", ""))
+    return None
+
+
 def _parse_event_count(section: str) -> int | None:
     match = re.search(r"(?m)^\s*Total\s*=\s*([\d,]+)\s*$", section)
     return int(match.group(1).replace(",", "")) if match else None
@@ -552,11 +564,16 @@ def _parse_etw_kind(section: str) -> dict[str, Any]:
     histogram = _parse_histogram(section)
     module_usage = table["module_usage_us"]
     total_us = sum(sum(values.values()) for values in module_usage.values())
-    gpu_us = sum(
-        sum(values.values())
+    gpu_modules = {
+        module: values
         for module, values in module_usage.items()
         if module.casefold() in GPU_MODULES
-    )
+    }
+    gpu_us = sum(sum(values.values()) for values in gpu_modules.values())
+    gpu_per_cpu = {cpu: 0 for cpu in table["per_cpu_us"]}
+    for values in gpu_modules.values():
+        for cpu, usec in values.items():
+            gpu_per_cpu[cpu] = gpu_per_cpu.get(cpu, 0) + usec
     mean_us = (total_us / count) if count else None
     bins = histogram["bins"]
     return {
@@ -569,6 +586,7 @@ def _parse_etw_kind(section: str) -> dict[str, Any]:
             max((int(item["upper_us"]) for item in bins if int(item["count"]) > 0), default=None)
         ),
         "gpu_module_execution_us": gpu_us,
+        "gpu_per_cpu_execution_us": gpu_per_cpu,
         "per_cpu_execution_us": table["per_cpu_us"],
         "module_execution_us": module_usage,
         "duration_histogram": bins,
@@ -687,16 +705,20 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
             "one_percent_low_fps",
             "zero_point_one_percent_low_fps",
             "average_display_change_fps",
+            "dpc_event_count",
             "dpc_total_execution_us",
             "dpc_mean_execution_us",
             "dpc_p95_bucket_upper_us",
             "dpc_p99_bucket_upper_us",
             "dpc_gpu_module_execution_us",
+            "isr_event_count",
             "isr_total_execution_us",
             "isr_mean_execution_us",
             "isr_p95_bucket_upper_us",
             "isr_p99_bucket_upper_us",
             "isr_gpu_module_execution_us",
+            "trace_lost_events",
+            "trace_lost_buffers",
         )
         for key in metric_keys:
             values = [item.get(key) for item in items]
@@ -709,6 +731,23 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
                 (float(value) for value in values if value is not None),
                 default=None,
             )
+        for kind in ("dpc", "isr"):
+            for prefix in ("", "gpu_"):
+                map_key = f"{kind}_{prefix}per_cpu_execution_us"
+                lp_ids = sorted({
+                    int(lp)
+                    for item in items
+                    for lp in (item.get(map_key) or {}).keys()
+                })
+                for lp in lp_ids:
+                    per_run_values = [
+                        (item.get(map_key) or {}).get(str(lp))
+                        for item in items
+                    ]
+                    numeric = [float(value) for value in per_run_values if value is not None]
+                    row[f"median_{kind}_{prefix}lp{lp}_execution_us"] = (
+                        float(median(numeric)) if numeric else None
+                    )
         summary.append(row)
 
     summary_path = session_dir / "summary.json"
@@ -761,6 +800,10 @@ def run_affinity_benchmark(
     if not cfg.xperf.enabled:
         raise RuntimeError(
             "Benchmark Lab requires xperf DPC/ISR tracing. Set [xperf] enabled=true in config.ini."
+        )
+    if cfg.settings.sync_driver_affinity:
+        raise RuntimeError(
+            "Benchmark Lab requires sync_driver_affinity=false so the test process remains unrestricted."
         )
     xperf_path = Path(cfg.xperf.location)
     if not xperf_path.is_file():
@@ -966,6 +1009,23 @@ def run_affinity_benchmark(
                 if not etl_path.is_file() or etl_path.stat().st_size == 0:
                     raise RuntimeError(f"xperf did not create an ETL trace: {etl_path}")
 
+                trace_stats_path = run_dir / "tracestats.txt"
+                _run_command(
+                    [
+                        str(xperf_path), "-i", str(etl_path), "-o",
+                        str(trace_stats_path), "-a", "tracestats", "-timespan", "actual",
+                    ],
+                    timeout=120,
+                    stdout_path=run_dir / "xperf-tracestats-generation.txt",
+                )
+                trace_stats_text = trace_stats_path.read_text(encoding="utf-8", errors="replace")
+                trace_lost_events = _parse_lost_counter(
+                    trace_stats_text, (r"events?\\s+lost", r"lost\\s+events?")
+                )
+                trace_lost_buffers = _parse_lost_counter(
+                    trace_stats_text, (r"buffers?\\s+lost", r"lost\\s+buffers?")
+                )
+
                 _run_command(
                     [str(xperf_path), "-i", str(etl_path), "-o", str(report_path), "-a", "dpcisr"],
                     timeout=120,
@@ -997,6 +1057,7 @@ def run_affinity_benchmark(
                     "dpc_p99_bucket_upper_us": dpc.get("p99_bucket_upper_us"),
                     "dpc_gpu_module_execution_us": dpc.get("gpu_module_execution_us"),
                     "dpc_per_cpu_execution_us": dpc.get("per_cpu_execution_us", {}),
+                    "dpc_gpu_per_cpu_execution_us": dpc.get("gpu_per_cpu_execution_us", {}),
                     "isr_event_count": isr.get("event_count"),
                     "isr_total_execution_us": isr.get("total_execution_us"),
                     "isr_mean_execution_us": isr.get("mean_execution_us"),
@@ -1004,6 +1065,10 @@ def run_affinity_benchmark(
                     "isr_p99_bucket_upper_us": isr.get("p99_bucket_upper_us"),
                     "isr_gpu_module_execution_us": isr.get("gpu_module_execution_us"),
                     "isr_per_cpu_execution_us": isr.get("per_cpu_execution_us", {}),
+                    "isr_gpu_per_cpu_execution_us": isr.get("gpu_per_cpu_execution_us", {}),
+                    "trace_lost_events": trace_lost_events,
+                    "trace_lost_buffers": trace_lost_buffers,
+                    "trace_stats": str(trace_stats_path.relative_to(session_dir)),
                     "etw_parse_status": parse_status,
                     "presentmon_csv": str(csv_path.relative_to(session_dir)),
                     "dpcisr_report": str(report_path.relative_to(session_dir)),
@@ -1017,8 +1082,10 @@ def run_affinity_benchmark(
                     f"    Avg {frame['average_present_fps']:.2f} FPS | "
                     f"P99 {frame['p99_present_frametime_ms']:.3f} ms | "
                     f"DPC {dpc.get('event_count', 'n/a')} events | "
-                    f"GPU-module DPC {dpc.get('gpu_module_execution_us', 'n/a')} us | "
-                    f"ETW {parse_status}"
+                    f"DPC P99 bucket <= {dpc.get('p99_bucket_upper_us', 'n/a')} us | "
+                    f"GPU DPC {dpc.get('gpu_module_execution_us', 'n/a')} us | "
+                    f"ETW loss {trace_lost_events if trace_lost_events is not None else 'unknown'} | "
+                    f"{parse_status}"
                 )
 
             _terminate_process(benchmark_process)
