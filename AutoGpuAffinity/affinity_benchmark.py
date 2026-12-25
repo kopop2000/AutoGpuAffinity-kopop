@@ -483,18 +483,31 @@ def _parse_usage_table(section: str) -> dict[str, Any]:
 
     expected = len(cpu_ids)
     for line in section.splitlines():
-        if "," not in line:
-            continue
-        fields = line.split(",")
-        if len(fields) != expected + 1:
-            continue
+        # Current xperf versions use comma-separated CPU cells. Some older WPT
+        # builds emit the same cells as whitespace-separated columns.
+        if "," in line:
+            fields = line.split(",")
+            if len(fields) != expected + 1:
+                continue
+            raw_cpu_cells = fields[:-1]
+            raw_module = fields[-1]
+        else:
+            tokens = line.split()
+            if len(tokens) != expected * 2 + 1:
+                continue
+            raw_cpu_cells = [
+                " ".join(tokens[index:index + 2])
+                for index in range(0, expected * 2, 2)
+            ]
+            raw_module = tokens[-1]
+
         # xperf may quote module labels (notably "Unknown").
-        module = fields[-1].strip().strip('"').strip("'").strip()
+        module = raw_module.strip().strip('"').strip("'").strip()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", module):
             continue
         cpu_values: dict[str, int] = {}
         valid = True
-        for cpu, field in zip(cpu_ids, fields[:-1]):
+        for cpu, field in zip(cpu_ids, raw_cpu_cells):
             match = re.fullmatch(r"\s*(\d+)\s+([0-9]+(?:\.[0-9]+)?)\s*", field)
             if not match:
                 valid = False
