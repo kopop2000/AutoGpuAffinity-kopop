@@ -794,12 +794,14 @@ def _write_summary(session_dir: Path, run_records: list[dict[str, Any]]) -> list
             "dpc_mean_execution_us",
             "dpc_p95_bucket_upper_us",
             "dpc_p99_bucket_upper_us",
+            "dpc_max_bucket_upper_us",
             "dpc_gpu_module_execution_us",
             "isr_event_count",
             "isr_total_execution_us",
             "isr_mean_execution_us",
             "isr_p95_bucket_upper_us",
             "isr_p99_bucket_upper_us",
+            "isr_max_bucket_upper_us",
             "isr_gpu_module_execution_us",
             "trace_lost_events",
             "trace_lost_buffers",
@@ -1192,6 +1194,7 @@ def run_affinity_benchmark(
                     "dpc_mean_execution_us": dpc.get("mean_execution_us"),
                     "dpc_p95_bucket_upper_us": dpc.get("p95_bucket_upper_us"),
                     "dpc_p99_bucket_upper_us": dpc.get("p99_bucket_upper_us"),
+                    "dpc_max_bucket_upper_us": dpc.get("max_nonempty_bucket_upper_us"),
                     "dpc_gpu_module_execution_us": dpc.get("gpu_module_execution_us"),
                     "dpc_per_cpu_execution_us": dpc.get("per_cpu_execution_us", {}),
                     "dpc_gpu_per_cpu_execution_us": dpc.get("gpu_per_cpu_execution_us", {}),
@@ -1200,6 +1203,7 @@ def run_affinity_benchmark(
                     "isr_mean_execution_us": isr.get("mean_execution_us"),
                     "isr_p95_bucket_upper_us": isr.get("p95_bucket_upper_us"),
                     "isr_p99_bucket_upper_us": isr.get("p99_bucket_upper_us"),
+                    "isr_max_bucket_upper_us": isr.get("max_nonempty_bucket_upper_us"),
                     "isr_gpu_module_execution_us": isr.get("gpu_module_execution_us"),
                     "isr_per_cpu_execution_us": isr.get("per_cpu_execution_us", {}),
                     "isr_gpu_per_cpu_execution_us": isr.get("gpu_per_cpu_execution_us", {}),
@@ -1223,7 +1227,8 @@ def run_affinity_benchmark(
                     f"    Avg {frame['average_present_fps']:.2f} FPS | "
                     f"P99 {frame['p99_present_frametime_ms']:.3f} ms | "
                     f"DPC {dpc.get('event_count', 'n/a')} events | "
-                    f"DPC P99 bucket <= {dpc.get('p99_bucket_upper_us', 'n/a')} us | "
+                    f"DPC P99 <= {dpc.get('p99_bucket_upper_us', 'n/a')} us, "
+                    f"max bucket <= {dpc.get('max_nonempty_bucket_upper_us', 'n/a')} us | "
                     f"GPU DPC {dpc.get('gpu_module_execution_us', 'n/a')} us | "
                     f"ETW loss {trace_lost_events if trace_lost_events is not None else 'unknown'} | "
                     f"{parse_status}"
