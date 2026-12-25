@@ -1,60 +1,120 @@
-# AutoGpuAffinity
+# AutoGpuAffinity — Benchmark Lab
 
-[![Downloads](https://img.shields.io/github/downloads/valleyofdoom/AutoGpuAffinity/total.svg)](https://github.com/valleyofdoom/AutoGpuAffinity/releases)
+AutoGpuAffinity compares GPU interrupt-affinity candidates by running a repeatable graphics workload and collecting PresentMon plus Windows ETW DPC/ISR data for every measurement.
 
-<img src="/assets/img/example-output.png" width="1000">
+> **Important:** the benchmark changes GPU interrupt-affinity registry values and restarts the display driver. The application saves the original values before the first change and attempts to restore them on normal exit, errors, or Ctrl+C. A recovery journal is retained in the session directory. A hard power loss or forced termination can prevent cleanup; the next launch detects a pending journal and offers to restore it. Driver restarts can temporarily interrupt the display.
 
-> [!IMPORTANT]
-> Restarting a GPU driver during the legacy affinity benchmark can temporarily interrupt the display. Use the original sweep only when you understand this risk.
+## What Benchmark Lab tests
 
-## Usage
+The default configuration runs candidates in this exact order:
 
-\`\`\`text
-AutoGpuAffinity [-h] [--config CONFIG] [--analyze CSV_DIRECTORY]
-                [--apply-affinity CPU] [--capture-game PROCESS.EXE]
-                [--duration SECONDS] [--sample-interval SECONDS]
-                [--output-dir DIRECTORY]
-\`\`\`
+1. Every active logical processor individually: LP0, LP1, ... LP11.
+2. Each physical core's SMT sibling pair, discovered from Windows CPU Set topology: LP0+LP1, LP2+LP3, ... .
 
-### Real-game diagnostic capture (new test mode)
+On a six-core / twelve-thread Ryzen 5 5600 this is 18 candidates: 12 single-LP masks followed by 6 two-LP masks. The program does not assume that processor numbering is the same on every computer; it discovers siblings from Windows CPU Set records. The current implementation supports a single processor group and KAFFINITY masks up to 64 LPs.
 
-The new \`--capture-game\` mode records a running game's actual frame presentation alongside CPU telemetry. It does **not** change GPU interrupt affinity, restart the display driver, or terminate unrelated processes.
+For every candidate:
 
-1. Launch the game and enter a repeatable scene.
-2. Keep the same graphics settings, cap, resolution, and scene for the entire capture.
-3. Run this from the directory containing \`AutoGpuAffinity.exe\`:
+- Apply one GPU interrupt-affinity mask and restart the detected GPU device(s).
+- Start the same bundled graphics workload without restricting the benchmark process to the selected LPs.
+- Warm up for 5 seconds (configurable).
+- Capture three separate 90-second measurements (configurable).
+- During every measurement, capture PresentMon and an xperf kernel ETW trace for DPC/ISR.
+- Stop only the process and tracing session started by this run.
+- Move to the next candidate.
 
-   \`\`\`bat
-   AutoGpuAffinity.exe --capture-game deadlock.exe --duration 180 --sample-interval 0.5
-   \`\`\`
+The three repetitions use one benchmark-process launch per candidate; PresentMon and ETW are restarted independently for each 90-second sample. Candidate order is singles first, then SMT pairs, as listed above. No Windows-default baseline is added to this sweep.
 
-4. The session folder contains:
-   - \`presentmon.csv\` — frame presentation data from the bundled PresentMon executable.
-   - \`cpu-telemetry.jsonl\` — per-logical-processor utilisation and CPU Set state samples.
-   - \`metadata.json\` — capture parameters, detected CPU topology, and initial CPU Set state.
-   - \`presentmon-stderr.txt\` — PresentMon diagnostic output.
+## Requirements
 
-The CPU Set \`Parked\` bit is the Windows scheduler/power-management parking state. It is **not** a measurement of CPU C-states, clock residency, or effective frequency. The application samples it periodically alongside per-logical-CPU utilisation so it can be correlated with frametime spikes. Windows documents the field in [SYSTEM_CPU_SET_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_cpu_set_information).
+- Windows 10 or later, 64-bit.
+- Run the program elevated (Administrator).
+- Install **Windows Performance Toolkit** from the Windows ADK. Benchmark Lab requires `xperf.exe`; it does not silently omit DPC/ISR measurements.
+- Ensure the configured `xperf.exe` path in `config.ini` is correct.
+- Close other tools that own the NT Kernel Logger / a kernel ETW trace before testing. Benchmark Lab checks for an active kernel logger and refuses to stop another tool's session.
+- Do not run another GPU-affinity utility during the experiment.
+- Keep the same graphics settings and avoid unrelated background workloads.
 
-For a first comparison, collect at least three captures of the same repeatable workload. Avoid changing settings or running background benchmarks between captures. Compare the PresentMon data and telemetry together; do not select a winning CPU from a single short run.
+## Configuration
 
-**This first test mode is a recorder, not yet an automated GPU-affinity sweep.** It is intended to establish reliable real-game measurements before comparing affinity candidates. The original automated benchmark still uses its bundled Vulkan/D3D9 workload and is not equivalent to benchmarking an actual game.
+The packaged `config.ini` uses these defaults:
 
-### Legacy synthetic benchmark
+```ini
+[settings]
+cache_duration=5
+benchmark_duration=90
+benchmark_repeats=3
+include_smt_pairs=true
+custom_cpus=[]
+api=1
+sync_driver_affinity=false
 
-The original automatic benchmark mode is retained for compatibility. Windows Performance Toolkit from the Windows ADK is required for optional DPC/ISR logging with xperf:
-- [Windows ADK](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install)
+[xperf]
+enabled=true
+save_etls=true
+```
 
-Maintain overclock settings with MSI Afterburner throughout the benchmark if applicable. Configure its path and profile in \`config.ini\`.
+- `cache_duration`: warm-up after starting each candidate's benchmark process.
+- `benchmark_duration`: duration of each independent measurement.
+- `benchmark_repeats`: number of measurements per candidate.
+- `include_smt_pairs`: append one mask for each pair of SMT siblings.
+- `custom_cpus`: optional subset of logical processors. Empty means every active LP. Pair tests are included only when both siblings are selected.
+- `sync_driver_affinity=false`: the benchmark process remains unrestricted; only GPU interrupt affinity changes.
+- `xperf.enabled=true`: mandatory for Benchmark Lab DPC/ISR measurements.
+- `xperf.save_etls=true`: retain each raw ETL trace for later inspection in WPA. Set it to false to keep the PresentMon CSV and text DPC/ISR report but remove the larger ETL files after analysis.
 
-## Analyze Old Sessions
+For the default Ryzen 5 5600 plan, the run produces 54 PresentMon CSV files and 54 DPC/ISR reports. With ETL retention enabled it also stores 54 raw kernel traces; required disk space depends on the system's interrupt activity.
 
-CSV logs can be analyzed at any time by passing the folder of CSVs to \`--analyze\`:
+## Results
 
-\`\`\`bat
-AutoGpuAffinity.exe --analyze ".\\captures\\AutoGpuAffinity-170523162424\\CSVs\\"
-\`\`\`
+A session is created under `captures/AutoGpuAffinity-<timestamp>/`:
 
-## Standalone Benchmarking
+- `manifest.json`: topology, test configuration, candidate plan, status and restoration result.
+- `affinity-backup.json`: original registry values and recovery status.
+- `summary.csv` / `summary.json`: median, minimum and maximum across the available repeats for every candidate.
+- `<candidate>/run-01/`, `run-02/`, `run-03/`: separate `presentmon.csv`, `dpcisr.txt`, `metrics.json`, command logs and (optionally) `kernel.etl`.
 
-AutoGpuAffinity can be used as a regular benchmark if \`custom_cpus\` is set to a single core in \`config.ini\`. This synthetic workload is useful for diagnostics, but does not replace real-game capture.
+PresentMon statistics include average present FPS, P95/P99/P99.9 present frametime, 1% Low, 0.1% Low, display-change FPS when available, and dropped Present events.
+
+The xperf report is parsed for:
+
+- DPC and ISR event counts.
+- Total and mean execution time.
+- Execution-time histogram bucket upper bounds for P95/P99.
+- Per-logical-processor execution time.
+- Per-module execution time, including NVIDIA and Windows graphics modules where reported.
+
+**Interpretation note:** xperf `dpcisr` measures DPC/ISR execution durations and CPU time. Its histogram-derived P95/P99 values are bucket upper bounds, not exact event percentiles. This report does **not** measure time waiting in the DPC queue; queue-wait latency is a separate ETW analysis problem. Raw ETLs are retained by default so the traces can be reopened in Windows Performance Analyzer.
+
+The program does not select a single winner using one FPS number. Compare the three repetitions, their spread, frametime tails, DPC/ISR measurements, and per-LP distribution. A result smaller than the run-to-run variation should be treated as a tie.
+
+## Safety and recovery
+
+Before changing affinity, Benchmark Lab snapshots the original `DevicePolicy` and `AssignmentSetOverride` values for each detected GPU PnP device under the 64-bit registry view. It records the snapshot before making changes and restores the original values exactly, including whether either value or the affinity-policy key was originally absent.
+
+If a previous run was forcibly interrupted and its journal remains pending, the next Benchmark Lab launch asks whether to restore the saved settings before proceeding. Do not delete a pending `affinity-backup.json` until the original settings have been restored.
+
+The tool does not globally terminate processes named `xperf.exe`, PresentMon, or the benchmark. It manages the processes it starts and will not issue a blanket `xperf -stop` to an existing trace at startup.
+
+## Real-game diagnostic capture
+
+The `--capture-game` mode records a running game's actual frame presentation alongside per-logical-CPU utilisation and Windows CPU Set state. It is diagnostic-only: it does not change affinity or restart the display driver.
+
+Example from an elevated terminal:
+
+```bat
+AutoGpuAffinity.exe --capture-game deadlock.exe --duration 180 --sample-interval 0.5
+```
+
+The CPU Set `Parked` bit is the Windows scheduler/power-management parking state. It is not a direct measurement of C-states, clock residency, or effective frequency.
+
+## Other commands
+
+```text
+AutoGpuAffinity.exe --help
+AutoGpuAffinity.exe --version
+AutoGpuAffinity.exe --analyze "<directory containing legacy CPU-<id>.csv files>"
+AutoGpuAffinity.exe --apply-affinity <logical-processor>
+```
+
+`--apply-affinity` is a manual one-off operation. Benchmark Lab is the recommended path for controlled multi-candidate measurements.
