@@ -918,23 +918,29 @@ def run_affinity_benchmark(
     print(f"Estimated minimum time excluding extra tool/driver overhead: {dt.timedelta(seconds=estimated_seconds)}")
     print("The benchmark process remains unrestricted by CPU affinity (sync_driver_affinity=false).")
     print(f"Registry backup: {backup_path}")
-    print("Press Enter to begin; Ctrl+C attempts ETW stop and affinity restoration.")
-    try:
-        input()
-    except KeyboardInterrupt:
-        write_affinity_journal(backup_path, snapshot, "not_started")
-        manifest["status"] = "cancelled_before_start"
-        manifest["finished_local"] = dt.datetime.now().astimezone().isoformat()
-        _atomic_json(session_dir / "manifest.json", manifest)
-        print("\nBenchmark cancelled before any affinity change.")
-        return 130
+    if not cfg.settings.skip_confirmation:
+        print("Press Enter to begin; Ctrl+C attempts ETW stop and affinity restoration.")
+        try:
+            input()
+        except KeyboardInterrupt:
+            write_affinity_journal(backup_path, snapshot, "not_started")
+            manifest["status"] = "cancelled_before_start"
+            manifest["affinity_restore_status"] = "not_modified"
+            manifest["finished_local"] = dt.datetime.now().astimezone().isoformat()
+            _atomic_json(session_dir / "manifest.json", manifest)
+            print("\nBenchmark cancelled before any affinity change.")
+            return 130
+    else:
+        print("Confirmation prompt disabled; starting Benchmark Lab.")
 
+    affinity_changes_started = False
     try:
         for index, candidate in enumerate(candidates, start=1):
             print(
                 f"\n[{index}/{len(candidates)}] {candidate.candidate_id}: "
                 f"{candidate.label} ({candidate.kind})"
             )
+            affinity_changes_started = True
             apply_affinity(hwids_gpu, candidate.processors, restart_driver)
 
             if cfg.msi_afterburner.profile > 0:
@@ -1020,10 +1026,10 @@ def run_affinity_benchmark(
                 )
                 trace_stats_text = trace_stats_path.read_text(encoding="utf-8", errors="replace")
                 trace_lost_events = _parse_lost_counter(
-                    trace_stats_text, (r"events?\\s+lost", r"lost\\s+events?")
+                    trace_stats_text, (r"events?\s+lost", r"lost\s+events?")
                 )
                 trace_lost_buffers = _parse_lost_counter(
-                    trace_stats_text, (r"buffers?\\s+lost", r"lost\\s+buffers?")
+                    trace_stats_text, (r"buffers?\s+lost", r"lost\s+buffers?")
                 )
 
                 _run_command(
@@ -1128,16 +1134,20 @@ def run_affinity_benchmark(
                     LOG.exception("Fallback ETW stop also failed.")
         _terminate_process(benchmark_process)
 
-        try:
-            restore_affinity(snapshot, restart_driver)
-            write_affinity_journal(backup_path, snapshot, "restored")
-            manifest["affinity_restore_status"] = "restored"
-            print(f"\n[RESTORE] Original GPU affinity settings restored. Backup: {backup_path}")
-        except Exception as exc:
-            restore_error = exc
-            write_affinity_journal(backup_path, snapshot, "pending", str(exc))
-            manifest["affinity_restore_status"] = "FAILED - recovery required"
-            LOG.exception("CRITICAL: GPU affinity restore failed. Backup retained at %s", backup_path)
+        if affinity_changes_started:
+            try:
+                restore_affinity(snapshot, restart_driver)
+                write_affinity_journal(backup_path, snapshot, "restored")
+                manifest["affinity_restore_status"] = "restored"
+                print(f"\n[RESTORE] Original GPU affinity settings restored. Backup: {backup_path}")
+            except Exception as exc:
+                restore_error = exc
+                write_affinity_journal(backup_path, snapshot, "pending", str(exc))
+                manifest["affinity_restore_status"] = "FAILED - recovery required"
+                LOG.exception("CRITICAL: GPU affinity restore failed. Backup retained at %s", backup_path)
+        else:
+            write_affinity_journal(backup_path, snapshot, "not_modified")
+            manifest["affinity_restore_status"] = "not_modified"
 
         manifest["finished_local"] = dt.datetime.now().astimezone().isoformat()
         manifest["completed_runs"] = len(run_records)
