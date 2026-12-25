@@ -22,6 +22,7 @@ from statistics import median
 from typing import Any, Callable, Iterable
 
 import game_capture
+from config import Api
 from framerate import Fps
 
 LOG = logging.getLogger("BENCHMARK")
